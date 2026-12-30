@@ -1,0 +1,13 @@
+[Unit]
+Description=Simple Media full-screen Slint client
+After=simple-media-server.service
+Wants=simple-media-server.service
+PartOf=graphical-session.target
+
+[Service]
+Environment=SIMPLE_MEDIA_MANAGED=1
+ExecCondition="%h/.local/bin/simple-media" enabled
+ExecStart="%h/.local/bin/simple-media" client
+Restart=on-failure
+RestartSec=5
+UMask=0077

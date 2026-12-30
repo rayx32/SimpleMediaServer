@@ -1,0 +1,158 @@
+export struct Tile {
+    label: string,
+    detail: string,
+    picture: image,
+    artwork: bool,
+    progress: float,
+    offline: bool,
+}
+
+component Caption inherits Text {
+    color: #f1f5fc;
+    font-weight: 550;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Theatre inherits Window {
+    title: "Simple Media";
+    preferred-width: 1280px;
+    preferred-height: 720px;
+    min-width: 640px;
+    min-height: 360px;
+    background: #0d1521;
+    default-font-family: "DejaVu Sans";
+    in property <string> screen;
+    in property <string> heading;
+    in property <string> summary;
+    in property <string> meta;
+    in property <string> primary;
+    in property <string> section;
+    in property <string> footer;
+    in property <string> note;
+    in property <string> entry;
+    in property <int> focus-index;
+    in property <int> nav-index;
+    in property <[Tile]> tiles;
+    in property <image> backdrop;
+    in property <bool> has-art;
+    in property <bool> pointer;
+    in property <bool> buttons;
+    callback action(string);
+    callback hit(int);
+    callback hover(int);
+    callback typed(string);
+    private property <length> u: min(self.width/1280,self.height/720);
+    private property <color> mint: #8ce8bb;
+    private property <bool> home: screen == "home";
+    private property <bool> typing: screen == "typing";
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        key-pressed(e) => {
+            if e.repeat && (e.text == Key.Return || e.text == Key.Escape) {return accept;}
+            if e.text == Key.LeftArrow {root.action("left");}
+            else if e.text == Key.RightArrow {root.action("right");}
+            else if e.text == Key.DownArrow {root.action("down");}
+            else if e.text == Key.UpArrow {root.action("up");}
+            else if e.text == Key.PageUp {root.action("prev");}
+            else if e.text == Key.PageDown {root.action("next");}
+            else if e.text == Key.Return {root.action("ok");}
+            else if e.text == Key.Escape {root.action("back");}
+            else if e.text == Key.Backspace {root.action("delete");}
+            else if e.text == Key.F11 {root.action("fullscreen");}
+            else if e.text == Key.F1 {root.action("menu");}
+            else if e.modifiers.control && (e.text=="q" || e.text=="Q") {root.action("quit");}
+            else {root.typed(e.text);}
+            return accept;
+        }
+    }
+    frame := Rectangle { x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        width: root.u*1280;
+        height: root.u*720;
+        Image { x: 0px; width: parent.width; height: parent.height; source: root.has-art ? root.backdrop : @image-url("landscape.svg"); image-fit: cover; }
+        Rectangle { background: @linear-gradient(90deg,#0d1521 1%,#0d1521ee 25%,#0d152177 51%,#0d152100 86%); }
+        Rectangle { background: @linear-gradient(0deg,#0d1521 18%,#0d1521d9 38%,#0d152100 66%,#0d152177 100%); }
+        if !root.home : Rectangle { background: #0c1420da; }
+        TouchArea {
+            mouse-cursor: root.pointer ? default : none;
+            moved => {root.hover(-100);}
+            scroll-event(e) => {
+                if e.delta-y < 0px {root.action("down");} else {root.action("up");}
+                return accept;
+            }
+        }
+        Caption { x: 59*root.u; y: 29*root.u; height: 48*root.u; text: "❯❯"; font-size: 30*root.u; color: root.mint; }
+        Caption { x: 116*root.u; y: 29*root.u; height: 48*root.u; text: "Simple Media"; font-size: 26*root.u; font-weight: 750; }
+        if root.home : Rectangle {
+            for label[i] in ["Home", "Movies","TV", "Search","Settings"]: Rectangle {
+                x: (521 + i*141)*root.u; y: 24*root.u; width: 134*root.u; height: 54*root.u;
+                border-radius: 27*root.u;
+                background: root.focus-index == -10-i ? root.mint : #0d152174;
+                Caption { text:label; font-size:20*root.u; color: root.focus-index == -10-i ? #0d1521 : root.nav-index == i ? root.mint : #fff; horizontal-alignment:center; }
+                TouchArea {mouse-cursor: root.pointer ? MouseCursor.pointer : none; moved=>{root.hover(-10-i);} clicked=>{root.hit(-10-i);} }
+            }
+            Caption { x:60*root.u; y:125*root.u; width:730*root.u; height:78*root.u; text:root.heading; font-size:56*root.u; font-weight:750; }
+            Caption { x:62*root.u; y:209*root.u; width:740*root.u;height:32*root.u;text:root.meta; font-size:21*root.u; color:#c0d0df; }
+            Caption { x:62*root.u; y:252*root.u; width:666*root.u;height:92*root.u;text:root.summary; wrap:word-wrap; vertical-alignment:top; font-weight:400; font-size:22*root.u; }
+            for label[i] in [root.primary,root.buttons ? "Details" : "Settings"]: Rectangle {
+                x:(62 + 272*i)*root.u; y:361*root.u; width:(i==0 ? 253 : 155)*root.u; height:57*root.u;
+                border-radius:29*root.u;
+                property <bool> on: root.focus-index == -1-i || (i==0 && root.focus-index>=0);
+                background: on ? root.mint : #253446;
+                Caption { text:label; horizontal-alignment:center; font-size:21*root.u; color:parent.on ? #08281f : #e1ebf4; font-weight:680; }
+                TouchArea {mouse-cursor: root.pointer ? MouseCursor.pointer : none; moved=>{root.hover(-1-i);} clicked=>{root.hit(-1-i);} }
+            }
+            Caption { x:62*root.u; y:452*root.u; height:37*root.u; text:root.section; font-size:24*root.u; font-weight:700; }
+            for tile[i] in root.tiles: Rectangle {
+                x:(60+i*236)*root.u; y:502*root.u; width:216*root.u; height:125*root.u;
+                border-radius:12*root.u; border-width:3*root.u; border-color: root.focus-index==i ? root.mint : transparent;
+                Rectangle {
+                    x:6*root.u; y:6*root.u;width:parent.width - 12*root.u;height:parent.height - 12*root.u;
+                    border-radius:7*root.u;clip:true;
+                    Image {width:parent.width;height:parent.height;source:tile.artwork ? tile.picture : @image-url("landscape.svg");image-fit:cover;}
+                    Rectangle {background: @linear-gradient(0deg,#050a16fa,#08122400);}
+                    if tile.offline : Rectangle {background:#0a121d99; Caption {x:12*root.u;y:6*root.u;text:"Offline";color:#ffb997;font-size:18*root.u;}}
+                    Caption { x:12*root.u;y:69*root.u;width:parent.width - 24*root.u;height:34*root.u;font-size:19*root.u;font-weight:700;text:tile.label; }
+                    Rectangle {x:0px;y:parent.height - 4*root.u;width:tile.progress * parent.width;height:4*root.u;background:root.mint;}
+                }
+                TouchArea {mouse-cursor:root.pointer ? MouseCursor.pointer : none; moved=>{root.hover(i);} clicked=>{root.hit(i);} }
+            }
+        }
+        if !root.home : Rectangle {
+            Caption {x:58*root.u; y:92*root.u; width:1130*root.u; height:61*root.u; text:root.heading;font-size:42*root.u;font-weight:700;}
+            Caption {x:61*root.u;y:157*root.u;width:1140*root.u;height:35*root.u;text:root.meta;color:#b5c6d6;font-size:20*root.u;}
+            if root.typing : Rectangle {
+                x:60*root.u;y:210*root.u;width:1150*root.u;height:67*root.u;background:#0b121e;border-width:2*root.u;border-color:root.mint;border-radius:12*root.u;
+                Caption {x:20*root.u;width:parent.width - 40*root.u;height:parent.height;text:root.entry;font-size:25*root.u;}
+            }
+            for tile[i] in root.tiles : Rectangle {
+                x:root.typing ? (60+mod(i,10)*116)*root.u : 60*root.u;
+                y:root.typing ? (292+floor(i/10)*59)*root.u : (211+i*70)*root.u;
+                width:(root.typing ? 106 : 1160)*root.u;
+                height:(root.typing ? 51 : 60)*root.u;
+                property <bool> on:root.focus-index==i;
+                border-radius:11*root.u; background:on ? root.mint : #223143;
+                Caption { x:root.typing ? 0px : 20*root.u; width:root.typing ? parent.width : 790*root.u;height:parent.height; horizontal-alignment:root.typing ? center : left; text:tile.label; color:parent.on ? #08281f : #f3f6fc; font-weight:600;font-size:root.typing ? 20*root.u : 23*root.u; }
+                if !root.typing : Caption {x:810*root.u;width:328*root.u;height:parent.height;horizontal-alignment:right;text:tile.detail; color:parent.on ? #154d3b : #b6cad9; font-size:20*root.u;}
+                TouchArea {mouse-cursor:root.pointer ? MouseCursor.pointer : none; moved=>{root.hover(i);}clicked=>{root.hit(i);} }
+            }
+        }
+        if root.heading == "Credits" : Image {
+             x:60*root.u; y:535*root.u; width:228*root.u; height:36*root.u;
+             source:@image-url("tmdb.svg"); image-fit:contain;
+        }
+        if !root.home: Rectangle {
+            x:1077*root.u;y:25*root.u;width:142*root.u;height:53*root.u;border-radius:27*root.u;
+            background:ba.has-hover ? #415872 : #26374b;
+            Caption {text:"‹   Back";horizontal-alignment:center;font-size:21*root.u;}
+            ba:=TouchArea{mouse-cursor:MouseCursor.pointer;clicked=>{root.action("back");}}
+        }
+        Caption { x:62*root.u;y:654*root.u;width:1060*root.u;height:47*root.u;font-size:18*root.u;text:root.note!=""?root.note:root.footer;color:root.note!="" ? #ffd298 : #b0bfd0; }
+        for label[i] in ["‹","›"] : Rectangle {
+            x:(1106+58*i)*root.u;y:653*root.u;width:48*root.u;height:48*root.u;border-radius:24*root.u;
+            background:na.has-hover ? #405671 : #233348;
+            Caption {text:label;font-size:33*root.u;horizontal-alignment:center;}
+            na:=TouchArea{mouse-cursor:MouseCursor.pointer;clicked=>{root.action(i==0 ? "prev" : "next");}}
+        }
+    }
+}

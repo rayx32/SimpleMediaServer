@@ -1,0 +1,18 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+<defs>
+ <linearGradient id="sky" x1="0%" x2="0%" y1="0%" y2="100%">
+ <stop stop-color="#111d39"/><stop offset=".39" stop-color="#805068"/><stop offset=".65" stop-color="#f28a6a"/><stop offset="1" stop-color="#192737"/>
+ </linearGradient>
+ <g id="pine"><path d="M0 -106 -19 -54 -10 -57 -26 -26 -15 -29 -33 0H33L15 -29 26 -26 10 -57 19 -54Z"/></g>
+ <g id="grove"><use xlink:href="#pine" transform="translate(0,0) scale(.65)"/><use xlink:href="#pine" transform="translate(24,0) scale(.48)"/><use xlink:href="#pine" transform="translate(52,0) scale(.94)"/><use xlink:href="#pine" transform="translate(89,0) scale(.68)"/></g>
+</defs>
+<rect width="1280" height="720" fill="url(#sky)"/>
+<g fill="#ffedc8"><circle cx="907" cy="235" r="105"/><circle cx="680" cy="156" r="1.2"/><circle cx="893" cy="80" r="2"/><circle cx="568" cy="236" r="2"/><circle cx="762" cy="96" r="2"/><circle cx="654" cy="43" r="1"/><circle cx="1130" cy="66" r="1.5"/><circle cx="1180" cy="193" r="1.4"/><circle cx="968" cy="113" r="1"/><circle cx="1070" cy="80" r="1.5"/><circle cx="784" cy="187" r="1.7"/></g>
+<path fill="#764d63" d="M0 249 433 282 614 377 795 241 847 274 900 225 1056 369 1204 218 1280 281V720H0Z"/>
+<path fill="#483b59" d="M0 370 133 278 530 366 724 294 895 416 1033 329 1102 358 1280 256V720H0Z"/>
+<path fill="#26334a" d="M0 351 566 290 761 395 808 359 992 466 1232 353 1280 328V720H0Z"/>
+<g fill="#101f32">
+<path d="M0 369 546 344 754 410 907 482 1037 392 1108 384 1280 349V720H0Z"/>
+<use xlink:href="#grove" transform="translate(626,439) scale(.8)"/><use xlink:href="#grove" transform="translate(708,469) scale(1.1)"/><use xlink:href="#grove" transform="translate(819,490) scale(.64)"/><use xlink:href="#grove" transform="translate(1177,371) scale(.79)"/>
+<g transform="translate(1075,277)" stroke="#101f32" stroke-width="6"><path d="M-37 130 -22 6 M37 130 22 6 M-26 23 33 105M26 23 -33 105M-30 62H30M9 -28V-94" fill="none"/><path d="M-48 5H48M-33 0V-36H33V0ZM-46 -36 0 -54 46 -36Z"/><path d="M-26 -28H26V-10H-26Z" stroke="none" fill="#ffdc8c"/><path d="M-10 -28V-10M9 -28V-10" stroke-width="4"/><circle cx="9" cy="-94" r="4" stroke="none" fill="#ff715e"/></g>
+</g></svg>

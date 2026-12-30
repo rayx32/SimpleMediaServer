@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -eu
+# Both XDG autostart and labwc may call this file at sign-in.
+exec 9>"${XDG_RUNTIME_DIR:-$HOME/.local/share}/simple-media-start.lock"
+flock -n 9 || exit 0
+for name in DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE; do
+    if [[ -n ${!name:-} ]]; then systemctl --user import-environment "$name"; fi
+done
+systemctl --user start simple-media-server.service
+# Run in the active local seat so UDisks can apply normal user permissions.
+"$HOME/.local/bin/simple-media" mount-selected || true
+if [[ ${1:-} == --install ]]; then
+    systemctl --user restart simple-media-client.service
+else
+    systemctl --user start simple-media-client.service
+fi
