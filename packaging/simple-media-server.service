@@ -3,7 +3,7 @@ Description=Simple Media library and streaming service
 
 [Service]
 Type=simple
-ExecStart="%h/.local/bin/simple-media" server
+ExecStart="%h/.local/bin/simple-media-server"
 Restart=on-failure
 RestartSec=4
 UMask=0077

@@ -19,3 +19,17 @@ CREATE TABLE IF NOT EXISTS tracks(
  media INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE, stamp TEXT, file INTEGER,
  name TEXT,PRIMARY KEY(media,stamp,file)
 );
+
+-- TV identity and provider metadata are independent of file stamps and progress.
+CREATE TABLE IF NOT EXISTS tv_shows(
+ key TEXT PRIMARY KEY, title TEXT NOT NULL, year TEXT NOT NULL, guide TEXT,
+ next_lookup INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tv_episodes(
+ media INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+ series TEXT NOT NULL REFERENCES tv_shows(key), season INTEGER NOT NULL,
+ number INTEGER NOT NULL, through INTEGER NOT NULL DEFAULT 0,
+ title TEXT NOT NULL, summary TEXT DEFAULT '', still TEXT DEFAULT '', cover TEXT DEFAULT '',
+ verified INTEGER DEFAULT 0, manual INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS tv_by_series ON tv_episodes(series,season,number);

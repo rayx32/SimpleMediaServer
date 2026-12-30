@@ -1,0 +1,9 @@
+[package]
+name = "simple-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+simple-media-server = { path = "../server" }
+simple-media-client = { path = "../client" }

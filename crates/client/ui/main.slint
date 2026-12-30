@@ -1,0 +1,397 @@
+import "fonts/Inter-Regular.ttf";
+import "fonts/Inter-SemiBold.ttf";
+import "fonts/Inter-Bold.ttf";
+
+export struct Tile {
+    label: string,
+    number: string,
+    detail: string,
+    picture: image,
+    artwork: bool,
+    progress: float,
+    offline: bool,
+}
+
+export struct Rail {
+    label: string,
+    cursor: int,
+    cards: [Tile],
+    start: int,
+    total: int,
+    full-count: int,
+    section: int,
+}
+
+component Caption inherits Text {
+    color: #f1f5fc;
+    font-weight: 600;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Theatre inherits Window {
+    title: "Simple Media";
+    preferred-width: 1280px;
+    preferred-height: 720px;
+    min-width: 640px;
+    min-height: 360px;
+    background: #0d1521;
+    default-font-family: "Inter";
+    in property <string> screen;
+    in property <string> heading;
+    in property <string> summary;
+    in property <string> meta;
+    in property <string> primary;
+    in property <string> section;
+    in property <string> season;
+    in property <bool> gamepad;
+    in property <bool> searching;
+    in property <bool> grid;
+    in property <Rail> rail;
+    in property <[int]> section-counts;
+    private property <bool> featured: home && !grid && !searching;
+    private property <bool> posters: featured && rail.section != 0;
+    in property <int> columns: 2;
+    in property <string> empty-action;
+    callback page-shelf(bool);
+    callback switch-shelf(int);
+    in property <string> counter;
+    in property <image> still;
+    in property <bool> has-still;
+    private property <bool> episodes: screen == "episodes";
+    in property <string> footer;
+    in property <string> note;
+    in property <string> entry;
+    in property <int> focus-index;
+    in property <[Tile]> tiles;
+    in property <image> backdrop;
+    in property <bool> has-art;
+    in property <bool> pointer;
+    callback action(string);
+    callback hit(int);
+    callback hover(int);
+    callback typed(string);
+    callback pasted(string);
+    private property <length> u: min(self.width/1280,self.height/720);
+    private property <color> mint: #8ce8bb;
+    private property <bool> home: screen == "home";
+    private property <bool> typing: screen == "typing";
+    forward-focus: keyboard;
+    // Use the window's clipboard backend. The controller editor owns the value and cursor.
+    clipboard-reader := TextInput {
+        visible: false;
+        enabled: false;
+        single-line: false;
+        input-type: password;
+    }
+    keyboard := FocusScope {
+        key-pressed(e) => {
+            if e.repeat && (e.text == Key.Return || e.text == Key.Escape) {return accept;}
+            if e.modifiers.control && (e.text == "v" || e.text == "V") {
+                if root.typing && !e.repeat {
+                    clipboard-reader.paste();
+                    root.pasted(clipboard-reader.text);
+                    clipboard-reader.text = "";
+                }
+                return accept;
+            }
+            if e.text == Key.LeftArrow {root.action("left");}
+            else if e.text == Key.RightArrow {root.action("right");}
+            else if e.text == Key.DownArrow {root.action("down");}
+            else if e.text == Key.UpArrow {root.action("up");}
+            else if e.text == Key.PageUp {root.action("prev");}
+            else if e.text == Key.PageDown {root.action("next");}
+            else if e.text == Key.Return {root.action("ok");}
+            else if e.text == Key.Escape {root.action("back");}
+            else if e.text == Key.Backspace {root.action("delete");}
+            else if e.text == Key.F11 {root.action("fullscreen");}
+            else if e.text == Key.F1 {root.action("menu");}
+            else if e.modifiers.control && (e.text=="q" || e.text=="Q") {root.action("quit");}
+            else {root.typed(e.text);}
+            return accept;
+        }
+    }
+    frame := Rectangle { x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        width: root.u*1280;
+        height: root.u*720;
+        if root.featured : Rectangle {
+            background: #0b131f;
+            Image {
+                x:294*root.u; y:0px; width:986*root.u; height:555*root.u; image-fit:cover;
+                source:root.has-art ? root.backdrop : @image-url("landscape.svg");
+            }
+            Rectangle { background: @linear-gradient(90deg, #0b131f 23%, #0b131ff0 32%, #0b131fb3 49%, #0b131f7d 57%, #0b131f12 72%, #0b131f08 100%); }
+            Rectangle { background: @linear-gradient(0deg, #0b131f 42%, #0b131fca 52%, #0b131f08 75%, #0b131f08 88%, #0b131f93 100%); }
+            Caption {
+                x:53*root.u; y:93*root.u; width:795*root.u; height:76*root.u;
+                text:root.heading; font-size:(root.heading.character-count>24 ? 42 : 60)*root.u;
+                font-weight:700; letter-spacing:-1.8*root.u;
+            }
+            Caption {
+                x:56*root.u; y:172*root.u; width:886*root.u; height:29*root.u;
+                text:root.meta; font-size:18*root.u; color:#c8dbe7;
+            }
+            Caption {
+                x:56*root.u; y:(root.meta=="" ? 177 : 216)*root.u; width:642*root.u; height:100*root.u;
+                text:root.summary; wrap:word-wrap; vertical-alignment:top; font-weight:400; font-size:20*root.u; color:#e1e9f2;
+            }
+        }
+        if root.home && !root.featured : Rectangle {
+            background: @linear-gradient(160deg, #131f2c 0%, #0c141f 45%, #090f19 100%);
+        }
+        if !root.home : Rectangle {
+            Image { x:270*root.u; y:0px; width:1010*root.u; height:570*root.u; source:root.has-art ? root.backdrop : @image-url("landscape.svg"); image-fit:cover; }
+            Rectangle { background: @linear-gradient(0deg,#0c1420 18%,#0c1420e6 100%); }
+        }
+        TouchArea {
+            mouse-cursor: root.pointer ? default : none;
+            moved => { root.hover(-100); }
+            scroll-event(e) => {
+                if e.delta-y < 0px {root.action(root.home && !root.grid ? "right" : "down");} else {root.action(root.home && !root.grid ? "left" : "up");}
+                return accept;
+            }
+        }
+        if !root.episodes && (!root.home || (!root.searching && !root.grid)) : Rectangle {
+            Image { x:51*root.u; y:22*root.u; width:39*root.u; height:36*root.u; source:@image-url("icons/brand.svg"); }
+            Caption { x:101*root.u; y:16*root.u; height:48*root.u; text:"Simple Media"; font-size:25*root.u; font-weight:700; letter-spacing:-0.8*root.u; }
+        }
+        if root.episodes || ((root.searching || root.grid) && root.home) : Rectangle {
+            x:54*root.u; y:22*root.u; width:128*root.u; height:48*root.u; border-radius:24*root.u;
+            background:back-touch.has-hover ? #405671 : #203147;
+            Image { x:22*root.u; width:21*root.u; height:21*root.u; source:@image-url("icons/back.svg"); }
+            Caption { x:53*root.u; height:parent.height; text:"Back"; font-size:20*root.u; }
+            back-touch:=TouchArea {mouse-cursor:MouseCursor.pointer; clicked=>{root.action("back");}}
+        }
+        if root.home : Rectangle {
+            for label[i] in ["Search","Settings"]: Rectangle {
+                x:(954 + i*134)*root.u; y:18*root.u; width:(125+i*15)*root.u; height:44*root.u;
+                property <bool> on:root.focus-index == -10-i;
+                border-radius:22*root.u; background:on ? root.mint : root.featured ? #09121dba : transparent;
+                Image { x:16*root.u; y:11*root.u; width:22*root.u; height:22*root.u; source:i==0 ? @image-url("icons/search.svg") : @image-url("icons/settings.svg"); colorize:parent.on ? #0d1521 : #cedae6; }
+                Caption { x:48*root.u; height:parent.height; text:label; font-size:18*root.u; color:parent.on ? #0d1521 : #e1eaf2; }
+                TouchArea { mouse-cursor:root.pointer ? MouseCursor.pointer : none; moved=>{root.hover(-10-i);} clicked=>{root.hit(-10-i);} }
+            }
+            if !root.featured : Rectangle { x:54*root.u; y:77*root.u; width:1172*root.u; height:1*root.u; background:#ffffff17; }
+            if root.featured : Rectangle {
+                x:54*root.u; y:334*root.u; width:1172*root.u; height:50*root.u;
+                Rectangle { x:0px; y:parent.height - 1*root.u; width:parent.width; height:1*root.u; background:#ffffff20; }
+                for label[r] in ["Recently Played", "Movies", "TV"] : Rectangle {
+                    x:(r==0 ? 0 : r==1 ? 241 : 392)*root.u;
+                    width:(r==0 ? 203 : r==1 ? 115 : 66)*root.u; height:parent.height;
+                    property <bool> selected:root.rail.section==r && root.rail.total>0;
+                    property <color> tint:selected ? root.mint : tab.has-hover ? #ffffff : tab.enabled ? #cddae7 : #8697a9;
+                    Image {
+                        x:0px; y:10*root.u; width:25*root.u; height:25*root.u; colorize:parent.tint;
+                        source:r==0 ? @image-url("icons/history.svg") : r==1 ? @image-url("icons/film.svg") : @image-url("icons/tv.svg");
+                    }
+                    Caption { x:36*root.u; height:44*root.u; text:label; font-size:21*root.u; font-weight:700; letter-spacing:-0.4*root.u; color:parent.tint; }
+                    if self.selected : Rectangle { x:0px; y:parent.height - 3*root.u; height:3*root.u; width:parent.width; background:root.mint; border-radius:2*root.u; }
+                    tab:=TouchArea { enabled:root.section-counts[r]>0; mouse-cursor:MouseCursor.pointer; clicked=>{root.switch-shelf(r);} }
+                }
+            }
+            Rectangle {
+                x:48*root.u; y:(root.featured ? 337 : 86)*root.u; width:1184*root.u;
+                height:(root.featured ? 320 : root.grid ? 574 : 386)*root.u;
+                if !root.featured : Rectangle {
+                    Image {
+                        x:7*root.u; y:10*root.u; width:24*root.u; height:24*root.u;
+                        source:root.searching ? @image-url("icons/search.svg") : rail.section==0 ? @image-url("icons/history.svg") : rail.section==1 ? @image-url("icons/film.svg") : @image-url("icons/tv.svg");
+                        colorize:root.mint;
+                    }
+                    Caption {
+                        x:43*root.u; y:3*root.u; width:830*root.u; height:38*root.u;
+                        text:rail.label; font-size:23*root.u; letter-spacing:-0.45*root.u; font-weight:700;
+                    }
+                }
+                if rail.full-count>rail.total : Rectangle {
+                    x:664*root.u; y:2*root.u; width:238*root.u; height:36*root.u; border-radius:18*root.u;
+                    property <bool> selected: root.focus-index==-20-rail.section;
+                    background:selected ? root.mint : #213447;
+                    Image { x:14*root.u; width:18*root.u; height:18*root.u; source:@image-url("icons/grid.svg"); colorize:parent.selected ? #0c2422 : root.mint; }
+                    Caption { x:42*root.u; width:150*root.u; height:parent.height; text:"Browse all  ·  "+rail.full-count; font-size:16*root.u; color:parent.selected ? #0c2422 : #ebf3fb; }
+                    Rectangle { x:198*root.u; width:26*root.u; height:24*root.u; border-radius:(root.gamepad ? 12 : 6)*root.u; background:#0c1825;
+                        Caption { text:root.gamepad ? "X" : "G"; font-size:14*root.u; color:#dceafa; horizontal-alignment:center; }
+                    }
+                    TouchArea { mouse-cursor:MouseCursor.pointer; moved=>{root.hover(-20-rail.section);} clicked=>{root.hit(-20-rail.section);} }
+                }
+                if rail.total>(root.featured ? 1 : root.grid ? root.columns*3 : root.columns) : Rectangle {
+                    y:0px; height:40*root.u;
+                    Caption { x:904*root.u; width:170*root.u; height:40*root.u; font-size:16*root.u; horizontal-alignment:right; color:#a4b7ca; text:root.featured ? "\{rail.cursor+1}  /  \{rail.total}" : "\{rail.start+1}–\{rail.start+rail.cards.length}  /  \{rail.total}"; }
+                    for k in 2: Rectangle {
+                        x:(1093+45*k)*root.u; y:1*root.u; width:38*root.u; height:38*root.u; border-radius:19*root.u;
+                        property <bool> enabled: rail.total<=root.columns || (k==0 ? rail.start>0 : rail.start+rail.cards.length<rail.total);
+                        background: move.has-hover && enabled ? #405671 : #233348;
+                        Image {width:21*root.u; height:21*root.u; source:k==0 ? @image-url("icons/left.svg") : @image-url("icons/right.svg"); colorize:parent.enabled ? white : #63798c;}
+                        move:=TouchArea{enabled:parent.enabled; mouse-cursor:MouseCursor.pointer; clicked=>{root.page-shelf(k==1);}}
+                    }
+                }
+                for tile[c] in rail.cards : Rectangle {
+                    property <int> index:c;
+                    property <bool> focused:root.focus-index==index;
+                    property <bool> large:root.columns==2;
+                    x:mod(c,root.columns)*parent.width/root.columns;
+                    y:(root.featured ? 60 : root.grid ? 47 + floor(c/root.columns)*174 : 42)*root.u;
+                    width:parent.width/root.columns; height:root.featured ? 251*root.u : root.grid ? 170*root.u : parent.height - 48*root.u;
+                    border-radius:17*root.u; border-width:3*root.u; border-color:focused ? root.mint : transparent;
+                    Rectangle {
+                        x:6*root.u; y:6*root.u; width:parent.width - 12*root.u; height:parent.height - 12*root.u;
+                        border-radius:11*root.u; clip:true;
+                        property <bool> large:parent.large;
+                        Image { width:parent.width; height:parent.height; source:tile.artwork ? tile.picture : @image-url("landscape.svg"); image-fit:cover; }
+                        Rectangle {
+                            background:root.posters ? @linear-gradient(0deg,#050b16fc 0%,#050b16cf 13%,#050b1600 36%) : @linear-gradient(0deg,#060b13ff 0%,#060b13c9 22%,#060b1300 66%);
+                        }
+                        if tile.offline : Rectangle {
+                            x:12*root.u; y:12*root.u; width:84*root.u; height:30*root.u; background:#09111cec; border-radius:7*root.u;
+                            Caption {text:"Offline"; color:#ffc395; font-size:15*root.u; horizontal-alignment:center;}
+                        }
+                        Caption {
+                            x:(root.posters ? 10 : parent.large ? 24 : 16)*root.u;
+                            y:parent.height - (root.posters ? 44 : parent.large ? 92 : 65)*root.u;
+                            width:parent.width - self.x * 2; height:(parent.large ? 44 : 30)*root.u;
+                            text:tile.label; font-size:(root.posters ? 17 : parent.large ? 34 : 22)*root.u; font-weight:700; letter-spacing:-0.4*root.u;
+                        }
+                        if !root.posters : Caption {
+                            x:(parent.large ? 24 : 16)*root.u; y:parent.height - (parent.large ? 47 : 35)*root.u; width:parent.width - self.x * 2; height:(parent.large ? 26 : 21)*root.u;
+                            text:tile.detail; font-size:(parent.large ? 19 : 15)*root.u; color:#d3e0ed; font-weight:400;
+                        }
+                        if tile.progress>0 : Rectangle { y:parent.height - 5*root.u; width:parent.width; height:5*root.u; background:#425064;
+                            Rectangle { x:0px; width:tile.progress * parent.width; background:root.mint; }
+                        }
+                    }
+                    card:=TouchArea {
+                        mouse-cursor: root.pointer ? MouseCursor.pointer : none;
+                        moved=>{root.hover(parent.index);}
+                        clicked=>{root.hit(parent.index);}
+                        pointer-event(event) => {
+                            if event.button==PointerEventButton.right && event.kind==PointerEventKind.up {
+                                root.hover(parent.index);
+                                root.action("options");
+                            }
+                        }
+                    }
+                    if self.focused && root.pointer : Rectangle {
+                        x:parent.width - 62*root.u; y:18*root.u; width:44*root.u; height:38*root.u; border-radius:19*root.u;
+                        background:more.has-hover ? #36536a : #08111cd9;
+                        Image {width:24*root.u; height:24*root.u; source:@image-url("icons/more.svg");}
+                        more:=TouchArea { mouse-cursor:MouseCursor.pointer; clicked=>{root.action("options");} }
+                    }
+                }
+            }
+            if root.empty-action!="" : Rectangle {
+                x:54*root.u; y:(root.searching ? 209 : 413)*root.u; width:204*root.u; height:50*root.u; border-radius:25*root.u;
+                background:root.focus-index>=0 ? root.mint : #233348;
+                Image { x:23*root.u; width:22*root.u; height:22*root.u; source:root.searching ? @image-url("icons/search.svg") : root.empty-action=="Add folder" ? @image-url("icons/folder.svg") : @image-url("icons/settings.svg"); colorize:root.focus-index>=0 ? #09201e : white; }
+                Caption {x:55*root.u; width:parent.width - 61*root.u; height:parent.height; text:root.empty-action; color:root.focus-index>=0 ? #09201e : white; font-size:18*root.u; }
+                TouchArea { mouse-cursor:MouseCursor.pointer; moved=>{root.hover(0);} clicked=>{root.hit(0);} }
+            }
+            if root.note=="" : HorizontalLayout {
+                x:55*root.u; y:670*root.u; height:30*root.u; spacing:28*root.u;
+                for label[i] in ["Select",root.featured ? "Section" : "Back","Options","Search","Settings",root.gamepad ? "Page" : "Full screen"] : HorizontalLayout {
+                    spacing:9*root.u;
+                    Rectangle {
+                        height:28*root.u; width:key-cap.preferred-width + 16*root.u; border-radius:7*root.u;
+                        border-width:1*root.u; border-color:#46586d; background:#192534;
+                        key-cap:=Caption {
+                            text:root.gamepad ? ["A",root.featured ? "↑ ↓" : "B","View","Y","Menu","LB / RB"][i] : ["Enter",root.featured ? "↑ ↓" : "Esc","I","/","F1","F11"][i];
+                            font-size:15*root.u; color:#d1deeb; horizontal-alignment:center;
+                        }
+                    }
+                    Caption {text:label; font-size:16*root.u; color:#99adbf; font-weight:400;}
+                }
+            }
+        }
+        if root.episodes : Rectangle {
+            Caption {x:209*root.u;y:20*root.u;width:632*root.u;height:54*root.u;text:root.section;font-weight:700;font-size:30*root.u;letter-spacing:-0.7*root.u;}
+            Rectangle {
+                x:851*root.u; y:22*root.u; width:219*root.u; height:48*root.u; border-radius:24*root.u;
+                background:root.focus-index==-3 ? root.mint : #26394c;
+                Caption { x:12*root.u; width:160*root.u; height:parent.height; text:root.season; color:root.focus-index==-3 ? #09201e : white; font-size:20*root.u; horizontal-alignment:center; }
+                Image { x:173*root.u; width:24*root.u; height:24*root.u; source:@image-url("icons/down.svg"); colorize:root.focus-index==-3 ? #09201e : white; }
+                TouchArea {mouse-cursor:MouseCursor.pointer; moved=>{root.hover(-3);} clicked=>{root.hit(-3);} }
+            }
+            Caption {x:1080*root.u;y:20*root.u;width:140*root.u;height:54*root.u;text:root.counter;color:#b8c8d8;horizontal-alignment:right;font-size:19*root.u;}
+            Rectangle {
+                x:55*root.u;y:103*root.u;width:462*root.u;height:260*root.u;border-radius:14*root.u;clip:true;
+                Image {width:parent.width;height:parent.height;source:root.has-still ? root.still : root.has-art ? root.backdrop : @image-url("landscape.svg");image-fit:cover;}
+            }
+            Caption {x:56*root.u;y:379*root.u;width:468*root.u;height:30*root.u;font-size:17*root.u;color:root.mint;text:root.meta;}
+            Caption {x:55*root.u;y:411*root.u;width:462*root.u;height:67*root.u;vertical-alignment:top;wrap:word-wrap;font-weight:700;font-size:27*root.u;text:root.heading;}
+            Caption {x:56*root.u;y:(root.heading.character-count > 26 ? 483 : 457)*root.u;width:458*root.u;height:(root.heading.character-count > 26 ? 87 : 113)*root.u;vertical-alignment:top;wrap:word-wrap;font-size:17*root.u;font-weight:400;color:#d3dfea;text:root.summary;}
+            for label[i] in [root.primary,""]: Rectangle {
+                x:(55 + 253*i)*root.u;y:585*root.u;width:(i==0 ? 237 : 62)*root.u;height:51*root.u;
+                border-radius:26*root.u;property <bool> on:root.focus-index==-1-i || (i==0 && root.focus-index>=0);
+                background:on ? root.mint : #2a3c52;
+                if i==0 : Rectangle {
+                    property <length> icon-space:label=="Check drive" ? 0px : 29*root.u;
+                    width:min(parent.width - 20*root.u, primary-label.preferred-width + icon-space);
+                    height:parent.height;
+                    x:(parent.width - self.width)/2;
+                    if label!="Check drive" : Image {
+                        x:0px; y:(parent.height - self.height)/2; width:20*root.u; height:20*root.u;
+                        source:@image-url("icons/play.svg"); colorize:root.focus-index>=-1 ? #0a2520 : #eff5fc;
+                    }
+                    primary-label:=Caption {
+                        x:parent.icon-space; y:0px; width:parent.width - self.x; height:parent.height;
+                        text:label; color:root.focus-index>=-1 ? #0a2520 : #eff5fc; font-size:19*root.u;
+                    }
+                }
+                if i==1 : Image {width:27*root.u; height:27*root.u; source:@image-url("icons/more.svg"); colorize:parent.on ? #0a2520 : white;}
+                TouchArea {mouse-cursor:MouseCursor.pointer;moved=>{root.hover(-1-i);}clicked=>{root.hit(-1-i);}}
+            }
+            for tile[i] in root.tiles: Rectangle {
+                x:552*root.u;y:(103+i*78)*root.u;width:670*root.u;height:67*root.u;
+                property <bool> on:root.focus-index==i;
+                border-radius:11*root.u;background:on ? root.mint : #203045;
+                Caption {x:14*root.u;width:69*root.u;height:parent.height;text:tile.number;horizontal-alignment:center;font-size:18*root.u;color:parent.on ? #25564b : #95b1c6;}
+                Caption {x:97*root.u;width:441*root.u;height:parent.height;text:tile.label;font-size:21*root.u;color:parent.on ? #071e1b : #f2f6fc;font-weight:650;}
+                Caption {x:544*root.u;width:104*root.u;height:parent.height;text:tile.detail;horizontal-alignment:right;font-size:17*root.u;color:parent.on ? #17483e : #b4c8dc;}
+                Rectangle {x:12*root.u;y:parent.height - 4*root.u;width:tile.progress*(parent.width - 24*root.u);height:4*root.u;background:parent.on ? #168568 : root.mint;}
+                TouchArea {mouse-cursor:root.pointer ? MouseCursor.pointer : none;moved=>{root.hover(i);}clicked=>{root.hit(i);}}
+            }
+        }
+        if !root.home && !root.episodes : Rectangle {
+            Caption {x:58*root.u; y:92*root.u; width:1130*root.u; height:61*root.u; text:root.heading;font-size:42*root.u;font-weight:700;}
+            Caption {x:61*root.u;y:157*root.u;width:1140*root.u;height:35*root.u;text:root.meta;color:#b5c6d6;font-size:20*root.u;}
+            if !root.typing && root.summary!="" : Caption {
+                x:61*root.u; y:198*root.u; width:1140*root.u; height:80*root.u;
+                vertical-alignment:top; wrap:word-wrap; font-size:18*root.u; font-weight:400; color:#d3dfea; text:root.summary;
+            }
+            if root.typing : Rectangle {
+                x:60*root.u;y:210*root.u;width:1150*root.u;height:67*root.u;background:#0b121e;border-width:2*root.u;border-color:root.mint;border-radius:12*root.u;
+                Caption {x:20*root.u;width:parent.width - 40*root.u;height:parent.height;text:root.entry;font-size:25*root.u;}
+            }
+            for tile[i] in root.tiles : Rectangle {
+                x:root.typing ? (60+mod(i,10)*116)*root.u : 60*root.u;
+                y:root.typing ? (292+floor(i/10)*59)*root.u : ((root.summary=="" ? 211 : 290)+i*70)*root.u;
+                width:(root.typing ? 106 : 1160)*root.u;
+                height:(root.typing ? 51 : 60)*root.u;
+                property <bool> on:root.focus-index==i;
+                border-radius:11*root.u; background:on ? root.mint : #223143;
+                Caption { x:root.typing ? 0px : 20*root.u; width:root.typing ? parent.width : 790*root.u;height:parent.height; horizontal-alignment:root.typing ? center : left; text:tile.label; color:parent.on ? #08281f : #f3f6fc; font-weight:600;font-size:root.typing ? 20*root.u : 23*root.u; }
+                if !root.typing : Caption {x:810*root.u;width:328*root.u;height:parent.height;horizontal-alignment:right;text:tile.detail; color:parent.on ? #154d3b : #b6cad9; font-size:20*root.u;}
+                TouchArea {mouse-cursor:root.pointer ? MouseCursor.pointer : none; moved=>{root.hover(i);}clicked=>{root.hit(i);} }
+            }
+        }
+        if root.heading == "Credits" && !root.home && !root.episodes : Image {
+             x:60*root.u; y:627*root.u; width:181*root.u; height:28*root.u;
+             source:@image-url("tmdb.svg"); image-fit:contain;
+        }
+        if !root.home && !root.episodes: Rectangle {
+            x:1077*root.u;y:25*root.u;width:142*root.u;height:53*root.u;border-radius:27*root.u;
+            background:ba.has-hover ? #415872 : #26374b;
+            Image { x:26*root.u; width:22*root.u; height:22*root.u; source:@image-url("icons/back.svg"); }
+            Caption { x:59*root.u; height:parent.height; text:"Back"; font-size:21*root.u; }
+            ba:=TouchArea{mouse-cursor:MouseCursor.pointer;clicked=>{root.action("back");}}
+        }
+        if !root.home || root.note!="" : Caption { x:56*root.u;y:654*root.u;width:1060*root.u;height:47*root.u;font-size:18*root.u;text:root.note!=""?root.note:root.footer;color:root.note!="" ? #ffd298 : #b0bfd0; }
+        if !root.home : Rectangle {
+            for i in 2 : Rectangle {
+                x:(1106+58*i)*root.u; y:653*root.u; width:48*root.u; height:48*root.u; border-radius:24*root.u;
+                background:na.has-hover ? #405671 : #233348;
+                Image {width:26*root.u; height:26*root.u; source:i==0 ? @image-url("icons/left.svg") : @image-url("icons/right.svg");}
+                na:=TouchArea{mouse-cursor:MouseCursor.pointer;clicked=>{root.action(i==0 ? "prev" : "next");}}
+            }
+        }
+    }
+}

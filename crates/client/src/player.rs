@@ -1,6 +1,7 @@
-use crate::{db::*, online, remote, storage};
+use crate::api::Api;
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
+use simple_media_shared::{path, Command as Op, Playback, Session};
 use std::{
     env, fs,
     io::Write,
@@ -9,28 +10,48 @@ use std::{
 };
 
 pub struct Player {
-    _lease: fs::File,
+    _session: ActiveSession,
     child: Child,
     ipc: PathBuf,
+}
+struct ActiveSession {
+    api: Api,
+    playback: Session,
     dir: PathBuf,
 }
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        let _ = self.api.send::<()>(Op::Stop {
+            playback: self.playback.clone(),
+        });
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
 impl Player {
-    pub fn start(db: &Db, id: i64, resume: bool) -> Result<Self> {
-        let lease = fs::File::create(data().join("playing.lock"))?;
-        lease.try_lock().context("Another movie is playing")?;
-        let movie = if remote::active() {
-            PathBuf::from(remote::url(&format!("files/{id}/stream"))?)
+    pub fn start(api: &Api, id: i64, resume: bool) -> Result<Self> {
+        let play: Playback = api.send(Op::Play { id })?;
+        let sid = play.session;
+        ensure!(
+            sid.len() == 64 && sid.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Invalid playback session"
+        );
+        let movie = if api.remote {
+            api.url(&format!("files/{id}/stream"))
         } else {
-            storage::file(db, id)?
+            play.local_file.context("Media path unavailable")?
         };
-        let (title, pos, watched): (String, f64, bool) = db.query_row(
-            "SELECT title,pos,watched FROM media WHERE id=?",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let sid = token();
+        let title = play.title;
+        let pos = play.position;
         let dir = env::temp_dir().join(format!("sm-{}", &sid[..16]));
         fs::create_dir(&dir)?;
+        let session = ActiveSession {
+            api: api.clone(),
+            playback: Session {
+                id,
+                session: sid.clone(),
+            },
+            dir: dir.clone(),
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -60,42 +81,35 @@ impl Player {
         .arg(format!("--input-ipc-server={}", path(&ipc)?))
         .arg(format!("--script={}", path(&script)?))
         .arg(format!("--force-media-title={title}"))
-        .arg(format!(
-            "--start={}",
-            if resume && !watched { pos } else { 0. }
-        ))
+        .arg(format!("--start={}", if resume { pos } else { 0. }))
         .env("SM_EXEC", env::current_exe()?)
         .env("SM_MEDIA", id.to_string())
         .env("SM_SESSION", &sid)
-        .env("SM_AUTOSUB", get(db, "autoSubs"))
-        .env("SM_LANG", get(db, "language"));
-        for (p, _) in online::cached(db, id)? {
-            cmd.arg(format!("--sub-file={p}"));
+        .env("SM_AUTOSUB", if play.auto_subs { "yes" } else { "no" })
+        .env("SM_TRACK_DIR", &dir)
+        .env_remove("SM_TUNNEL_PORT");
+        for file in play.subtitles {
+            if let Ok(p) = api.subtitle(id, file, &dir) {
+                cmd.arg(format!("--sub-file={}", path(&p)?));
+            }
         }
-        if remote::active() {
+        if api.remote {
+            cmd.env("SM_TUNNEL_PORT", api.port.to_string());
             let headers = dir.join("stream.conf");
             fs::write(
                 &headers,
-                format!(
-                    "http-header-fields=\"Authorization: {}\"\n",
-                    remote::auth(db)?
-                ),
+                format!("http-header-fields=\"Authorization: {}\"\n", api.auth()?),
             )?;
             cmd.arg(format!("--include={}", path(&headers)?));
         }
         cmd.arg("--").arg(movie);
-        db.execute(
-            "UPDATE media SET session=? WHERE id=?",
-            rusqlite::params![sid, id],
-        )?;
         let child = cmd
             .spawn()
             .context("Could not start mpv. Check that it is installed.")?;
         Ok(Self {
             child,
             ipc,
-            dir,
-            _lease: lease,
+            _session: session,
         })
     }
     pub fn action(&mut self, a: &str) -> Result<()> {
@@ -130,35 +144,37 @@ impl Drop for Player {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
-pub fn bridge(db: &Db, argv: &[String]) -> Result<()> {
+pub fn bridge(api: &Api, argv: &[String]) -> Result<()> {
     let id = env::var("SM_MEDIA")?.parse::<i64>()?;
-    let sess = env::var("SM_SESSION")?;
-    let active: String =
-        db.query_row("SELECT session FROM media WHERE id=?", [id], |r| r.get(0))?;
-    ensure!(active == sess && !active.is_empty(), "Old playback session");
+    let playback = Session {
+        id,
+        session: env::var("SM_SESSION")?,
+    };
     let arg = |idx| argv.get(idx).context("Missing argument");
     match arg(0)?.as_str() {
-        "save" => {
-            progress(
-                db,
-                id,
-                arg(1)?.parse()?,
-                arg(2)?.parse()?,
-                arg(3)? == "true",
-                &sess,
-            )?;
-            if remote::active() {
-                let _ = remote::push(db, id);
-            }
-        }
-        "find" => println!("{}", online::subtitles(db, id)?),
-        "get" => println!(
+        "save" => api.send::<()>(Op::Save {
+            playback,
+            pos: arg(1)?.parse()?,
+            duration: arg(2)?.parse()?,
+            watched: arg(3)? == "true",
+        })?,
+        "find" => println!(
             "{}",
-            json!({"path":online::download(db,id,arg(1)?.parse()?,arg(2)?)?})
+            api.send::<serde_json::Value>(Op::FindSubtitles { playback })?
         ),
+        "get" => {
+            let file = arg(1)?.parse()?;
+            api.send::<()>(Op::DownloadSubtitle {
+                playback,
+                file,
+                name: arg(2)?.clone(),
+            })?;
+            let dir =
+                PathBuf::from(env::var_os("SM_TRACK_DIR").context("Missing playback folder")?);
+            println!("{}", json!({"path":api.subtitle(id,file,&dir)?}));
+        }
         _ => anyhow::bail!("Unknown player operation"),
     }
     Ok(())

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{fs, thread, time::Duration};
 use ureq::Agent;
 use urlencoding::encode;
-fn client() -> Agent {
+pub(crate) fn client() -> Agent {
     Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(16)))
         .user_agent("SimpleMedia v0.1.0")
@@ -107,7 +107,12 @@ pub fn worker() -> Result<()> {
                 });
                 if let Some(r) = matching.next() {
                     if matching.next().is_none() {
-                        apply(&db, item, num(r)?, false)?
+                        apply(
+                            &db,
+                            item,
+                            r["id"].as_i64().context("Missing TMDB ID")?,
+                            false,
+                        )?
                     }
                 }
                 Ok(())
@@ -180,14 +185,26 @@ pub fn verify(db: &Db, which: &str) -> Result<()> {
 }
 pub fn subtitles(db: &Db, id: i64) -> Result<Value> {
     let (title, year, tid): (String, String, i64) =
-        db.query_row("SELECT title,year,tmdb FROM media WHERE id=?", [id], |r| {
+        db.query_row("SELECT coalesce(s.title,m.title),m.year,m.tmdb FROM media m LEFT JOIN tv_episodes e ON e.media=m.id LEFT JOIN tv_shows s ON s.key=e.series WHERE m.id=?", [id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
     let mut lang = get(db, "language");
     if lang.is_empty() {
         lang = "en".into()
     }
-    let q = if tid > 0 {
+    let episode = db
+        .query_row(
+            "SELECT season,number FROM tv_episodes WHERE media=? AND season>0 AND number>0",
+            [id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let q = if let Some((season, num)) = episode {
+        format!(
+            "query={}&season_number={season}&episode_number={num}",
+            encode(&title)
+        )
+    } else if tid > 0 {
         format!("tmdb_id={tid}")
     } else {
         format!(
@@ -220,22 +237,23 @@ pub fn subtitles(db: &Db, id: i64) -> Result<Value> {
     }
     Ok(Value::Array(choices))
 }
-pub fn cached(db: &Db, id: i64) -> Result<Vec<(String, String)>> {
-    let mut q=db.prepare("SELECT file,name FROM tracks t JOIN media m ON t.media=m.id AND t.stamp=m.stamp WHERE media=?")?;
+pub fn subtitle_path(n: i64) -> std::path::PathBuf {
+    data().join("cache").join(format!("sub-{n}.srt"))
+}
+pub fn cached(db: &Db, id: i64) -> Result<Vec<i64>> {
+    let mut q = db.prepare(
+        "SELECT file FROM tracks t JOIN media m ON t.media=m.id AND t.stamp=m.stamp WHERE media=?",
+    )?;
     let rows = q
-        .query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([id], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
-        .filter_map(|(n, name)| {
-            let p = data().join("cache").join(format!("sub-{n}.srt"));
-            p.is_file()
-                .then(|| (p.to_string_lossy().into_owned(), name))
-        })
+        .filter(|n| subtitle_path(*n).is_file())
         .collect())
 }
-pub fn download(db: &Db, id: i64, n: i64, name: &str) -> Result<String> {
-    let dest = data().join("cache").join(format!("sub-{n}.srt"));
+pub fn download(db: &Db, id: i64, n: i64, name: &str) -> Result<()> {
+    let dest = subtitle_path(n);
     if !dest.is_file() {
         let auth = login(db)?;
         let v = os(
@@ -271,5 +289,5 @@ pub fn download(db: &Db, id: i64, n: i64, name: &str) -> Result<String> {
         fs::rename(tmp, &dest)?;
     }
     db.execute("INSERT OR REPLACE INTO tracks(media,stamp,file,name) SELECT id,stamp,?,? FROM media WHERE id=?",params![n,name,id])?;
-    Ok(path(&dest)?.into())
+    Ok(())
 }

@@ -3991,19 +3991,51 @@ name = "simple-media"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "dirs",
+ "simple-media-client",
+ "simple-media-server",
+]
+
+[[package]]
+name = "simple-media-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "gilrs",
+ "image",
+ "serde",
+ "serde_json",
+ "simple-media-shared",
+ "slint",
+ "slint-build",
+ "ureq",
+]
+
+[[package]]
+name = "simple-media-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs",
  "rand",
  "regex",
  "rusqlite",
  "serde",
  "serde_json",
- "slint",
- "slint-build",
+ "simple-media-shared",
  "tiny_http",
  "ureq",
  "urlencoding",
  "walkdir",
+]
+
+[[package]]
+name = "simple-media-shared"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -6,6 +6,7 @@ use anyhow::{ensure, Result};
 use regex::Regex;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
+use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -21,13 +22,24 @@ use walkdir::WalkDir;
 
 pub static BUSY: AtomicBool = AtomicBool::new(false);
 pub static STATUS: Mutex<String> = Mutex::new(String::new());
-// A process-owned lease covers both the standalone and systemd worker.
-// If mpv or the client crashes, the kernel releases it.
+// Refresh on each progress heartbeat. Expiry lets the scanner recover if
+// the player disappears without closing a session, including on another host.
+static PLAYING: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+pub fn heartbeat(session: &str) {
+    *PLAYING.lock().unwrap() = Some((session.to_owned(), Instant::now()));
+}
+pub fn stop(session: &str) {
+    let mut active = PLAYING.lock().unwrap();
+    if active.as_ref().is_some_and(|(s, _)| s == session) {
+        *active = None;
+    }
+}
 pub fn playing() -> bool {
-    let Ok(f) = std::fs::File::open(data().join("playing.lock")) else {
-        return false;
-    };
-    f.try_lock_shared().is_err()
+    PLAYING
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(_, last)| last.elapsed() < Duration::from_secs(35))
 }
 fn status(t: String) {
     *STATUS.lock().unwrap() = t
@@ -55,6 +67,34 @@ fn title(s: &str) -> (String, String) {
     }
     (clean.trim().to_string(), String::new())
 }
+// Some libraries use a descriptive folder with a generic video name inside.
+fn movie_title(relative: &Path) -> (String, String) {
+    let stem = relative
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let (label, year) = title(stem);
+    let generic = matches!(
+        label.to_ascii_lowercase().as_str(),
+        "movie" | "video" | "main" | "film" | "title" | "feature"
+    ) || (stem.len() >= 12 && stem.chars().all(|c| c.is_ascii_hexdigit()));
+    if let Some(dir) = relative
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|s| s.to_str())
+    {
+        let folder = title(dir);
+        if generic || (!folder.1.is_empty() && year.is_empty()) {
+            return folder;
+        }
+    }
+    if generic {
+        ("Unidentified movie".into(), year)
+    } else {
+        (label, year)
+    }
+}
+
 fn probe(p: &Path) -> Value {
     let mut command = if cfg!(target_os = "linux") {
         let mut c = Command::new("timeout");
@@ -158,7 +198,7 @@ fn index(db: &Db, root: &Root, base: &Path) -> Result<()> {
             clean = false;
             continue;
         }
-        let (label, year) = title(p.file_stem().unwrap_or_default().to_str().unwrap_or(name));
+        let (label, year) = movie_title(Path::new(name));
         status(format!("Scanning · {label}"));
         let info = probe(p);
         let stream = &info["streams"][0];
@@ -207,7 +247,7 @@ fn index(db: &Db, root: &Root, base: &Path) -> Result<()> {
 pub fn run(db: &Db, ds: &[Drive]) -> Result<()> {
     let mut errors = vec![];
     for r in storage::roots(db)? {
-        match r.location(ds) {
+        match storage::location(&r, ds) {
             Ok(p) if p.is_dir() => {
                 if let Err(e) = index(db, &r, &p) {
                     errors.push(e.to_string())
@@ -222,6 +262,7 @@ pub fn run(db: &Db, ds: &[Drive]) -> Result<()> {
             }
         }
     }
+    crate::tv::index(db)?;
     let msg = errors.join(" · ");
     set(db, "status", &msg)?;
     status(msg);
@@ -290,5 +331,9 @@ mod tests {
             ("The Movie".into(), "2022".into())
         );
         assert_eq!(title("1917 (2019)").0, "1917");
+        assert_eq!(
+            movie_title(Path::new("Moon Trip (2009)/video.mkv")),
+            ("Moon Trip".into(), "2009".into())
+        );
     }
 }

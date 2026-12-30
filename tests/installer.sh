@@ -19,12 +19,16 @@ echo arm64
 SCRIPT
 chmod +x mock/record mock/dpkg
 for op in sudo systemctl labwc raspi-config;do ln -s record "mock/$op";done
-cp "${TEST_BINARY:-$root/target/debug/simple-media}" simple-media-arm64
-sha256sum simple-media-arm64 > SHA256SUMS
-cp -R "$root/packaging" .
-cp "$root/install.sh" .
-bash install.sh --autologin
-bash install.sh
+build="${TEST_BIN_DIR:-$root/target/debug}"
+bash "$root/packaging/bundle.sh" "$build" "$dir/installer.sh"
+bash installer.sh --autologin
+bash installer.sh
+for name in simple-media simple-media-client simple-media-server; do
+    cmp "$build/$name" "$HOME/.local/bin/$name"
+done
+for role in server client; do
+    grep -Fq "ExecStart=\"%h/.local/bin/simple-media-$role\"" "$HOME/.config/systemd/user/simple-media-$role.service"
+done
 test "$(grep -c 'simple-media-session' "$HOME/.config/labwc/autostart")" -eq 1
 grep -q 'existing command' "$HOME/.config/labwc/autostart"
 grep -q 'sudo raspi-config nonint do_boot_behaviour B4' calls

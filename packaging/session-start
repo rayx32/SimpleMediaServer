@@ -8,7 +8,7 @@ for name in DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_T
 done
 systemctl --user start simple-media-server.service
 # Run in the active local seat so UDisks can apply normal user permissions.
-"$HOME/.local/bin/simple-media" mount-selected || true
+"$HOME/.local/bin/simple-media-server" mount-selected || true
 if [[ ${1:-} == --install ]]; then
     systemctl --user restart simple-media-client.service
 else

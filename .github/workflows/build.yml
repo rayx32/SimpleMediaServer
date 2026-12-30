@@ -54,41 +54,54 @@ jobs:
           key: ${{ matrix.platform }}
       - name: Check formatting
         if: matrix.platform == 'linux-x64'
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - name: Build native release and run unit tests
         run: |
-          cargo build --release --locked
-          cargo test --release --locked
+          cargo build --workspace --release --locked
+          cargo test --workspace --release --locked
+          target/release/simple-media-server version
+          target/release/simple-media-client version
           target/release/simple-media version
       - name: Lint
         if: matrix.platform == 'linux-x64'
-        run: cargo clippy --release --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --release --locked --all-targets -- -D warnings
       - name: Package Raspberry Pi installer and check embedded binary
         if: matrix.platform == 'raspberry-pi-arm64'
         run: |
           test "$(uname -m)" = aarch64
-          bash packaging/bundle.sh target/release/simple-media
+          bash packaging/bundle.sh target/release
           installer="$PWD/dist/install-simple-media-pi.sh"
           cd "$RUNNER_TEMP"
           bash "$installer" --extract
           cd simple-media-installer
           sha256sum -c SHA256SUMS
-          cmp simple-media-arm64 "$GITHUB_WORKSPACE/target/release/simple-media"
+          for name in simple-media simple-media-server simple-media-client; do
+            cmp "bin/$name" "$GITHUB_WORKSPACE/target/release/$name"
+          done
       - name: Test library, playback ranges, boot preferences and installer
         if: runner.os == 'Linux'
         env:
-          TEST_BINARY: ${{ github.workspace }}/target/release/simple-media
+          TEST_BINARY: ${{ github.workspace }}/target/release/simple-media-server
+          TEST_BIN_DIR: ${{ github.workspace }}/target/release
         run: |
           python3 tests/service.py -v
+          python3 tests/roles.py -v
           bash tests/installer.sh
+      - name: Package and verify the SteamOS installer
+        if: matrix.platform == 'linux-x64'
+        run: |
+          bash packaging/bundle-steamos.sh
+          bash tests/steamos.sh dist/install-simple-media-steamos.sh target/release/simple-media
       - name: Package desktop binary
         if: matrix.platform != 'raspberry-pi-arm64'
         run: |
           mkdir -p dist
           if [[ "$RUNNER_OS" == Windows ]]; then
-            cp target/release/simple-media.exe dist/simple-media-windows-x64.exe
+            for name in simple-media simple-media-client simple-media-server; do
+              cp "target/release/$name.exe" "dist/$name-windows-x64.exe"
+            done
           else
-            tar -czf "dist/simple-media-${{ matrix.platform }}.tar.gz" -C target/release simple-media
+            tar -czf "dist/simple-media-${{ matrix.platform }}.tar.gz" -C target/release simple-media simple-media-client simple-media-server
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -114,5 +127,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum install-simple-media-pi.sh simple-media-linux-x64.tar.gz simple-media-macos-arm64.tar.gz simple-media-windows-x64.exe > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes ./*
+          sha256sum install-simple-media-{pi,steamos}.sh simple-media-{linux-x64,macos-arm64}.tar.gz simple-media{,-server,-client}-windows-x64.exe > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-from-tag ./*

@@ -1,0 +1,17 @@
+[package]
+name = "simple-media-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+simple-media-shared.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+gilrs = "0.11"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-2"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"

@@ -1,6 +1,8 @@
 # SimpleMediaServer
 
-> This is the original proposal. See the [setup guide](README.md) for the implemented Slint client, gilrs controller support, SSH streaming and current limitations.
+> This is the original proposal. The [current architecture and setup guide](README.md#server-and-client) covers the separate server and client crates, shared API and combined launcher.
+
+The [update design and Slint preview](docs/updates.md) cover independent client and server releases, approval prompts and safe restarts.
 
 **Proposed first deployment · Raspberry Pi 4B, USB movie drives, Xbox controller and HDMI TV**
 
@@ -54,7 +56,8 @@ Every screen has a visible selection and an exit. Preserve the selected item and
 | D-pad or left stick | Move focus | Left/right seek 10 seconds, up/down reveal controls |
 | A | Open, confirm or activate the focused action | Play/pause or confirm a menu selection |
 | B | Back or cancel | Close overlay first, otherwise stop and return to the same movie |
-| X | Play or resume the highlighted movie | Open subtitles, including online search and timing |
+| X | Browse all in Home sections with more than 20 titles, otherwise select | Open subtitles, including online search and timing |
+| View | Open title options | — |
 | Y | Search | Open audio track selection |
 | LB / RB | Page through posters | Previous / next chapter, or skip 60 seconds without chapters |
 | Menu | Open settings, including Libraries, Drives and Power | Open playback options |
@@ -65,8 +68,9 @@ Pump [SDL events on the main thread](https://wiki.libsdl.org/SDL3/SDL_PumpEvents
 
 ## Living-room experience
 
-- **Home** opens on Continue Watching, followed by Recently Added, Movies and TV Shows. Use large artwork, readable titles, a clear focus ring and predictable movement between rows. Load only visible posters and the next screenful.
-- **Details** shows the title, year, runtime, resolution, audio and subtitles. If progress exists, focus **Resume at 42:18** and offer **Play from beginning**. For a series, show the next unfinished episode and a season picker.
+- **Home** shows artwork and a synopsis for the selected title. Up and Down switch between Recently Played, Movies and TV. Show up to 20 titles per section, with a Browse all button for larger collections. The full grid pages through 12 titles at a time. Keep separate focus positions on Home, in the grid and in the episode list.
+- **Shows** open at the last played episode and season. Start on Season 1 when available and no history exists. Left and Right switch seasons. The season picker also lists specials and extras.
+- **Movies** play or resume on selection. Title options include metadata corrections, the synopsis and playback from the beginning.
 - **Playback** uses a full-screen player with a controller-operated overlay. Show the seek bar, elapsed and remaining time, audio and subtitle choices. Hide controls after inactivity. Keep open menus visible until the viewer dismisses them.
 - **Failures** keep the last good position. Distinguish an offline server, unavailable drive, rejected device and decoder failure. Offer Retry and Back. Never mark an interrupted stream as watched.
 

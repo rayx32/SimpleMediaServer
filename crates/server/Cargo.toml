@@ -1,0 +1,18 @@
+[package]
+name = "simple-media-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+simple-media-shared.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+ureq.workspace = true
+dirs = "6"
+rand = "0.8"
+regex = "1"
+rusqlite = { version = "0.38", features = ["bundled"] }
+tiny_http = "0.12"
+urlencoding = "2"
+walkdir = "2"

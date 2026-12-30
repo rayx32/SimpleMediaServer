@@ -1,7 +1,8 @@
 // Authenticated loopback API. For a second machine, forward only this port over SSH.
-use crate::{db::*, scan, storage};
+use crate::{commands, db::*, online, scan, storage};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
+use simple_media_shared::Command;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -89,44 +90,64 @@ fn stream(req: &Request, db: &Db, id: i64) -> Result<ResponseBox> {
     .with_chunked_threshold(usize::MAX)
     .boxed())
 }
-fn route(req: &mut Request, key: &str) -> Result<ResponseBox> {
-    if field(req, "Authorization") != Some(key) {
+struct Service {
+    local: String,
+    paired: String,
+    observer: commands::Observer,
+}
+fn route(req: &mut Request, service: &Service) -> Result<ResponseBox> {
+    let auth = field(req, "Authorization");
+    let local = auth == Some(&service.local);
+    if !local && auth != Some(&service.paired) {
         return Ok(reply(401, "{}"));
     }
     let db = open()?;
     let url = req.url().to_owned();
     let parts = url.trim_matches('/').split('/').collect::<Vec<_>>();
     match (req.method(), parts.as_slice()) {
-        (&Method::Get, ["v1", "items"]) => {
-            let mut list = items(&db)?;
-            for item in list.as_array_mut().unwrap() {
-                item.as_object_mut().unwrap().remove("file");
+        (&Method::Post, ["v1", "command"]) => {
+            let mut body = vec![];
+            req.as_reader().take(65537).read_to_end(&mut body)?;
+            if body.len() > 65536 {
+                return Ok(reply(413, "{}"));
             }
-            Ok(reply(200, list))
+            let Ok(cmd) = serde_json::from_slice::<Command>(&body) else {
+                return Ok(reply(400, "{}"));
+            };
+            if !local && matches!(cmd, Command::Admin(_)) {
+                return Ok(reply(403, "{}"));
+            }
+            match commands::handle(&db, &service.observer, local, cmd) {
+                Ok(body) => Ok(Response::from_string(body)
+                    .with_header(header("Content-Type", "application/json"))
+                    .boxed()),
+                Err(e) => Ok(reply(
+                    400,
+                    json!({"error":if local {e.to_string()} else {"Library request failed".into()}}),
+                )),
+            }
         }
+        (&Method::Get, ["v1", "items"]) => Ok(reply(200, json!(items(&db, false)?))),
         (&Method::Get, ["v1", "status"]) => Ok(reply(200, scan::state())),
         (&Method::Get | &Method::Head, ["v1", "files", id, "stream"]) => {
             stream(req, &db, id.parse()?)
         }
-        (&Method::Get, ["v1", "items", id, which @ ("poster" | "backdrop")]) => {
-            let id = id.parse::<i64>()?;
-            let key: String = db.query_row(
-                &format!("SELECT {which} FROM media WHERE id=?"),
-                [id],
-                |r| r.get(0),
-            )?;
-            ensure!(!key.is_empty(), "No artwork");
-            let p = if let Some(name) = key.strip_prefix("local:") {
-                let file = storage::file(&db, id)?;
-                let name = std::path::Path::new(name).file_name().unwrap_or_default();
-                let p = file.with_file_name(name);
-                ensure!(!p.is_symlink(), "Invalid image");
-                p
-            } else {
-                data().join("cache").join(key)
-            };
-            Ok(Response::from_file(File::open(p)?)
+        (
+            &Method::Get,
+            ["v1", "items", id, which @ ("poster" | "backdrop" | "season" | "still")],
+        ) => Ok(
+            Response::from_file(File::open(commands::artwork(&db, id.parse()?, which)?)?)
                 .with_header(header("Content-Type", "image/jpeg"))
+                .boxed(),
+        ),
+        (&Method::Get, ["v1", "items", id, "subtitles", file]) => {
+            let n: i64 = file.parse()?;
+            ensure!(
+                online::cached(&db, id.parse()?)?.contains(&n),
+                "Unknown track"
+            );
+            Ok(Response::from_file(File::open(online::subtitle_path(n))?)
+                .with_header(header("Content-Type", "application/x-subrip"))
                 .boxed())
         }
         (&Method::Post, ["v1", "items", id, "progress"]) => {
@@ -141,14 +162,19 @@ fn route(req: &mut Request, key: &str) -> Result<ResponseBox> {
         _ => Ok(reply(404, "{}")),
     }
 }
-pub fn run(port: u16, key: String) -> Result<()> {
+pub fn run(port: u16, key: String, admin: String) -> Result<()> {
+    let service = Arc::new(Service {
+        local: format!("Bearer {admin}"),
+        paired: format!("Bearer {key}"),
+        observer: commands::Observer::new()?,
+    });
     let listener = Arc::new(Server::http(("127.0.0.1", port)).map_err(|e| anyhow::anyhow!("{e}"))?);
     for _ in 0..4 {
         let server = listener.clone();
-        let bearer = format!("Bearer {key}");
+        let service = service.clone();
         thread::spawn(move || {
             for mut req in server.incoming_requests() {
-                let res = route(&mut req, &bearer).unwrap_or_else(|_| reply(404, "{}"));
+                let res = route(&mut req, &service).unwrap_or_else(|_| reply(404, "{}"));
                 let _ = req.respond(res.with_header(header("Cache-Control", "private, no-store")));
             }
         });

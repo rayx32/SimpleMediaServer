@@ -1,31 +1,12 @@
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+pub use simple_media_shared::{data, path, Episode, MediaItem, SECRET_KEYS};
+use std::{fs, time::Duration};
 
 pub type Db = Connection;
-pub fn data() -> PathBuf {
-    env::var_os("SIMPLE_MEDIA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::data_local_dir()
-                .expect("No home directory")
-                .join("simple-media")
-        })
-}
 pub fn init() -> Result<Db> {
-    fs::create_dir_all(data())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if fs::metadata(data())?.permissions().mode() & 0o077 != 0 {
-            fs::set_permissions(data(), fs::Permissions::from_mode(0o700))?;
-        }
-    }
+    simple_media_shared::private_dir(&data())?;
     fs::create_dir_all(data().join("cache"))?;
     let db = open()?;
     db.execute_batch(include_str!("schema.sql"))?;
@@ -51,10 +32,9 @@ pub fn set(db: &Db, k: &str, v: &str) -> Result<()> {
     )?;
     Ok(())
 }
-pub const SECRET_KEYS: [&str; 4] = ["tmdb", "opensubs", "username", "password"];
 pub fn preferences(db: &Db) -> Value {
     let mut j = json!({"autostart":get(db,"autostart")!="no","language":get(db,"language"),
- "metadata":!get(db,"tmdb").is_empty(),"autoSubs":get(db,"autoSubs")=="yes"});
+ "tvLookup":get(db,"tvLookup")!="no", "metadata":!get(db,"tmdb").is_empty(),"autoSubs":get(db,"autoSubs")=="yes"});
     for k in SECRET_KEYS {
         j[k] = json!(!get(db, k).is_empty());
     }
@@ -71,7 +51,7 @@ pub fn settings(db: &Db, j: &Value) -> Result<()> {
             set(&tx, k, v)?
         }
     }
-    for k in ["autostart", "autoSubs"] {
+    for k in ["autostart", "autoSubs", "tvLookup"] {
         if let Some(v) = j[k].as_bool() {
             set(&tx, k, if v { "yes" } else { "no" })?
         }
@@ -95,23 +75,53 @@ pub fn token() -> String {
 pub fn text(v: &Value, k: &str) -> Result<String> {
     Ok(v[k].as_str().context("Missing selection")?.to_string())
 }
-pub fn num(v: &Value) -> Result<i64> {
-    v["id"].as_i64().context("Missing ID")
-}
-pub fn path(p: &Path) -> Result<&str> {
-    p.to_str().context("Unsupported file name")
-}
-pub fn items(db: &Db) -> Result<Value> {
-    let mut q=db.prepare("SELECT m.id,title,year,overview,duration,pos,watched,width,height,codec,online,poster<>'',backdrop<>'',m.root,relative,kind,added,changed,art_rev,tmdb FROM media m JOIN roots r ON m.root=r.id ORDER BY title COLLATE NOCASE")?;
-    let list=q.query_map([],|r|Ok(json!({
- "id":r.get::<_,i64>(0)?,"title":r.get::<_,String>(1)?,"year":r.get::<_,String>(2)?,"overview":r.get::<_,String>(3)?,
- "duration":r.get::<_,f64>(4)?,"pos":r.get::<_,f64>(5)?,"watched":r.get::<_,bool>(6)?,
- "width":r.get::<_,i64>(7)?,"height":r.get::<_,i64>(8)?,"codec":r.get::<_,String>(9)?,
- "online":r.get::<_,bool>(10)?,"poster":r.get::<_,bool>(11)?,"backdrop":r.get::<_,bool>(12)?,
- "root":r.get::<_,i64>(13)?,"file":r.get::<_,String>(14)?,"kind":r.get::<_,String>(15)?,
- "added":r.get::<_,i64>(16)?,"changed":r.get::<_,i64>(17)?,"rev":r.get::<_,i64>(18)?,"tmdb":r.get::<_,i64>(19)?
- })))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Value::Array(list))
+pub fn items(db: &Db, local: bool) -> Result<Vec<MediaItem>> {
+    let mut q = db.prepare(
+        "SELECT m.id,coalesce(e.title,m.title),m.year,coalesce(e.summary,m.overview),duration,pos,watched,width,height,codec,online,
+                poster<>'',backdrop<>'',m.root,CASE WHEN ? THEN relative END,
+                kind,added,changed,art_rev,tmdb,e.series,e.season,e.number,e.through,e.verified
+         FROM media m JOIN roots r ON m.root=r.id LEFT JOIN tv_episodes e ON e.media=m.id
+         WHERE r.kind='Movies' OR e.media IS NOT NULL
+         ORDER BY coalesce(e.title,m.title) COLLATE NOCASE",
+    )?;
+    let list = q
+        .query_map([local], |r| {
+            Ok(MediaItem {
+                episode: if let Some(series) = r.get::<_, Option<String>>(20)? {
+                    Some(Episode {
+                        series,
+                        season: r.get(21)?,
+                        number: r.get(22)?,
+                        through: r.get(23)?,
+                        verified: r.get(24)?,
+                    })
+                } else {
+                    None
+                },
+                id: r.get(0)?,
+                title: r.get(1)?,
+                year: r.get(2)?,
+                overview: r.get(3)?,
+                duration: r.get(4)?,
+                pos: r.get(5)?,
+                watched: r.get(6)?,
+                width: r.get(7)?,
+                height: r.get(8)?,
+                codec: r.get(9)?,
+                online: r.get(10)?,
+                poster: r.get(11)?,
+                backdrop: r.get(12)?,
+                root: r.get(13)?,
+                file: r.get(14)?,
+                kind: r.get(15)?,
+                added: r.get(16)?,
+                changed: r.get(17)?,
+                rev: r.get(18)?,
+                tmdb: r.get(19)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(list)
 }
 pub fn progress(
     db: &Db,

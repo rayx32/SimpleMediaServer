@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-#[derive(Clone, Default, serde::Serialize, Debug)]
+#[derive(Clone, Debug)]
 pub struct Drive {
     pub uuid: String,
     pub label: String,
@@ -131,14 +131,7 @@ pub fn drive_action(db: &Db, id: &str, action: &str) -> Result<()> {
     );
     Ok(())
 }
-#[derive(serde::Serialize, Clone)]
-pub struct Root {
-    pub id: i64,
-    pub volume: String,
-    pub path: String,
-    pub name: String,
-    pub kind: String,
-}
+pub use simple_media_shared::Root;
 pub fn roots(db: &Db) -> Result<Vec<Root>> {
     let mut q = db.prepare("SELECT id,volume,path,name,kind FROM roots ORDER BY name")?;
     let v = q
@@ -160,18 +153,16 @@ fn under(base: &Path, p: &Path) -> Result<PathBuf> {
     ensure!(child.starts_with(base), "Outside selected folder");
     Ok(child)
 }
-impl Root {
-    pub fn location(&self, ds: &[Drive]) -> Result<PathBuf> {
-        if self.volume.is_empty() {
-            return Ok(PathBuf::from(&self.path).canonicalize()?);
-        }
-        let m = &ds
-            .iter()
-            .find(|d| d.uuid == self.volume && !d.mount.is_empty())
-            .context("Drive is offline")?
-            .mount;
-        under(Path::new(m), Path::new(&self.path))
+pub fn location(root: &Root, ds: &[Drive]) -> Result<PathBuf> {
+    if root.volume.is_empty() {
+        return Ok(PathBuf::from(&root.path).canonicalize()?);
     }
+    let m = &ds
+        .iter()
+        .find(|d| d.uuid == root.volume && !d.mount.is_empty())
+        .context("Drive is offline")?
+        .mount;
+    under(Path::new(m), Path::new(&root.path))
 }
 pub fn file(db: &Db, id: i64) -> Result<PathBuf> {
     let (rid, name): (i64, String) =
@@ -182,9 +173,12 @@ pub fn file(db: &Db, id: i64) -> Result<PathBuf> {
         .into_iter()
         .find(|v| v.id == rid)
         .context("Folder removed")?;
-    let base = root
-        .location(&drives(db).unwrap_or_default())
-        .context("Library offline")?;
+    let ds = if root.volume.is_empty() {
+        vec![]
+    } else {
+        drives(db)?
+    };
+    let base = location(&root, &ds).context("Library offline")?;
     let p = under(&base, Path::new(&name)).context("Movie unavailable")?;
     ensure!(p.is_file(), "Movie unavailable");
     Ok(p)
@@ -246,7 +240,7 @@ pub fn add(db: &Db, name: &str, kind: &str) -> Result<()> {
         }
     }
     for root in roots(db)? {
-        if let Ok(p) = root.location(&ds) {
+        if let Ok(p) = location(&root, &ds) {
             ensure!(
                 !p.starts_with(&base) && !base.starts_with(p),
                 "A library already includes this folder, or one of its subfolders"

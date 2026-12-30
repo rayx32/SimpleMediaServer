@@ -1,0 +1,183 @@
+import "../../ui/fonts/Inter-Regular.ttf";
+import "../../ui/fonts/Inter-SemiBold.ttf";
+import "../../ui/fonts/Inter-Bold.ttf";
+
+enum Decision { pending, later, skip, approved, automatic }
+
+component Label inherits Text {
+    color: #f4f7fc;
+    font-weight: 600;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component UpdatePreview inherits Window {
+    title: "Simple Media • Update design preview";
+    preferred-width: 1280px;
+    preferred-height: 720px;
+    min-width: 720px;
+    min-height: 405px;
+    default-font-family: "Inter";
+    background: #0b131f;
+    private property <length> u: min(self.width/1280, self.height/720);
+    private property <color> mint: #8ce8bb;
+    private property <int> choice: 4;
+    private property <bool> client-auto;
+    private property <bool> server-auto;
+    private property <Decision> client;
+    private property <Decision> server;
+    private property <bool> busy;
+    private property <bool> checked;
+    private property <bool> prompt;
+    private property <bool> for-server;
+    private property <string> role: for-server ? "Server" : "Client";
+    private property <string> note;
+    callback exit-preview;
+
+    function review(is-server: bool) {
+        root.for-server = is-server;
+        root.choice = 1;
+        root.prompt = true;
+    }
+    function check-releases(row: int) {
+        root.checked = true;
+        if root.client-auto && root.client == Decision.pending {root.client = Decision.automatic;}
+        if root.server-auto && root.server == Decision.pending {root.server = Decision.automatic;}
+        if root.busy {
+            root.note = "Playback is active. Prompts and restarts will wait.";
+        } else if row == 0 || row == 2 {
+            root.review(row == 2);
+        } else if root.client == Decision.pending {
+            root.review(false);
+        } else if root.server == Decision.pending {
+            root.review(true);
+        } else {
+            root.note = "Check complete. Select a version to review your choices.";
+        }
+    }
+    function status(d: Decision, is-server: bool) -> string {
+        if !root.checked {return "Check for update";}
+        if d == Decision.approved || d == Decision.automatic {
+            if root.busy {return "Waiting for playback";}
+            return d == Decision.automatic ? "Automatic update queued" : "Update approved";
+        }
+        if d == Decision.skip {return "Version skipped";}
+        if d == Decision.later {return "Reminder tomorrow";}
+        return is-server ? "1.4.3 available" : "1.8.0 available";
+    }
+    function respond(i: int) {
+        if root.for-server {
+            root.server = i == 0 ? Decision.approved : i == 1 ? Decision.later : Decision.skip;
+        } else {
+            root.client = i == 0 ? Decision.approved : i == 1 ? Decision.later : Decision.skip;
+        }
+        root.prompt = false;
+        root.choice = root.for-server ? 2 : 0;
+        root.note = root.role + (i == 0 ? " update approved. This preview installs nothing." :
+            i == 1 ? " reminder set for tomorrow." : " version skipped. Newer releases will still be offered.");
+    }
+    function select-row(i: int) {
+        root.choice = i;
+        root.note = "";
+        if i == 4 || i == 0 || i == 2 {
+            root.check-releases(i);
+        } else if i == 1 {
+            root.client-auto = !root.client-auto;
+            if root.checked && root.client-auto && root.client == Decision.pending {root.client = Decision.automatic;}
+            else if !root.client-auto && root.client == Decision.automatic {root.client = Decision.pending;}
+        } else if i == 3 {
+            root.server-auto = !root.server-auto;
+            if root.checked && root.server-auto && root.server == Decision.pending {root.server = Decision.automatic;}
+            else if !root.server-auto && root.server == Decision.automatic {root.server = Decision.pending;}
+        }
+    }
+    public function navigate(a: string) {
+        if a == "reset" {
+            root.choice = 4;
+            root.server = Decision.pending;
+            root.client = Decision.pending;
+            root.client-auto = false;
+            root.server-auto = false;
+            root.prompt = false;
+            root.busy = false;
+            root.checked = false;
+            root.note = "";
+        } else if a == "up" || a == "down" {
+            let n = root.prompt ? 3 : 5;
+            root.choice = mod(root.choice + n + (a == "up" ? -1 : 1), n);
+        } else if a == "back" {
+            if root.prompt {root.respond(1);} else {root.exit-preview();}
+        } else if a == "select" {
+            if root.prompt {root.respond(root.choice);} else {root.select-row(root.choice);}
+        } else if a == "playback" && !root.prompt {
+            root.busy = !root.busy;
+            root.note = root.busy ? "Playback is active. Choose Check now to see what happens." : "Playback ended.";
+            if !root.busy && root.checked { root.check-releases(4); }
+        }
+    }
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        key-pressed(e) => {
+            if e.repeat {return accept;}
+            if e.text == Key.UpArrow {root.navigate("up");}
+            if e.text == Key.DownArrow {root.navigate("down");}
+            if e.text == Key.Return {root.navigate("select");}
+            if e.text == Key.Escape {root.navigate("back");}
+            if e.text == "r" || e.text == "R" {root.navigate("reset");}
+            if e.text == "p" || e.text == "P" {root.navigate("playback");}
+            return accept;
+        }
+    }
+    Rectangle {
+        width:1280*root.u; height:720*root.u;
+        background:@linear-gradient(125deg,#101e2e 5%,#0b131f 58%,#0d1a29 100%);
+        Image { x:56*root.u; y:32*root.u; width:40*root.u; height:36*root.u; source:@image-url("../../ui/icons/brand.svg"); }
+        Label { x:106*root.u; y:29*root.u; height:43*root.u; text:"Simple Media"; font-size:25*root.u; letter-spacing:-0.7*root.u; font-weight:700; }
+        Label { x:754*root.u; y:34*root.u; width:462*root.u; height:35*root.u; text:"Design preview    ·    Sample versions"; font-size:17*root.u; color:#90abba; horizontal-alignment:right; }
+        if !root.prompt : Rectangle {
+            Label { x:57*root.u; y:94*root.u; height:60*root.u; text:"Updates"; font-size:44*root.u; font-weight:700; letter-spacing:-1.1*root.u; }
+            Label { x:60*root.u; y:158*root.u; height:32*root.u; text:"Checks run daily. When automatic updates are off, you’ll be asked before downloading."; font-size:20*root.u; color:#bfcede; font-weight:400; }
+            for label[i] in ["Client    ·    1.7.2","Update client automatically","Server    ·    1.4.2","Update server automatically","Check now"] : Rectangle {
+                x:58*root.u; y:(218+i*73+floor(i/2)*20)*root.u; width:1160*root.u; height:67*root.u;
+                property <bool> selected:root.choice==i;
+                property <bool> automatic:i==1 ? root.client-auto : root.server-auto;
+                background:selected ? root.mint : #1d2d40;
+                border-radius:12*root.u;
+                Label { x:26*root.u; height:parent.height; text:label; font-size:22*root.u; color:parent.selected ? #08241f : #f5f8fc; }
+                if i==0 || i==2 : Label {
+                    x:700*root.u; width:428*root.u; height:parent.height; horizontal-alignment:right;
+                    text:root.status(i==0 ? root.client : root.server, i==2); color:parent.selected ? #0d392e : root.mint; font-size:19*root.u;
+                }
+                if i==1 || i==3 : Rectangle {
+                    x:1067*root.u; width:62*root.u; height:34*root.u; border-radius:18*root.u;
+                    property <bool> automatic:parent.automatic;
+                    background:automatic ? #10795e : #53667a;
+                    Rectangle {x:(parent.automatic ? 32 : 4)*root.u; width:26*root.u; height:26*root.u; border-radius:13*root.u; background:white;}
+                }
+                if i==1 || i==3 : Label {
+                    x:788*root.u; width:259*root.u; height:parent.height; horizontal-alignment:right;
+                    text:parent.automatic ? "When idle" : "Ask first"; color:parent.selected ? #0d392e : #c1d3e2; font-size:18*root.u;
+                }
+                if i==4 : Image {x:1100*root.u; width:25*root.u; height:25*root.u; source:@image-url("../../ui/icons/right.svg"); colorize:parent.selected ? #0d392e : root.mint;}
+                TouchArea {mouse-cursor:pointer; moved=>{root.choice=i;} clicked=>{root.select-row(i);} }
+            }
+            Label {x:60*root.u; y:632*root.u; height:30*root.u; text:root.note; color:root.mint; font-size:18*root.u; }
+        }
+        if root.prompt : Rectangle {
+            x:145*root.u; y:99*root.u; width:990*root.u; height:528*root.u;
+            border-radius:22*root.u; background:#152538;
+            Label {x:43*root.u; y:31*root.u; height:36*root.u; text:root.for-server ? "SERVER    /    1.4.2   →   1.4.3    ·    7 MB" : "CLIENT    /    1.7.2   →   1.8.0    ·    23 MB"; font-size:17*root.u; color:root.mint; letter-spacing:1*root.u;}
+            Label {x:41*root.u; y:79*root.u; height:60*root.u; text:root.role+" update available"; font-size:43*root.u; font-weight:700; letter-spacing:-1*root.u; }
+            Label {x:44*root.u; y:147*root.u; height:40*root.u; text:root.for-server ? "Improves episode matching and library scans." : "Loads posters faster and improves controller navigation."; color:#e6eff9; font-size:22*root.u; font-weight:400;}
+            Label {x:44*root.u; y:192*root.u; height:40*root.u; text:root.for-server ? "The server will restart once all viewers are idle. Clients will reconnect." : "Only the client will restart. The server will stay online."; color:#b5cbe0; font-size:20*root.u; font-weight:400;}
+            for label[i] in [root.for-server ? "Update server when idle" : "Update client", "Remind me tomorrow", "Skip this version"]: Rectangle {
+                property <bool> selected:root.choice==i;
+                x:42*root.u; y:(257+i*76)*root.u; width:906*root.u; height:64*root.u; border-radius:12*root.u;
+                background:selected ? root.mint : #253950;
+                Label { x:25*root.u; height:parent.height; text:label; font-size:22*root.u; color:parent.selected ? #08241f : #f3f7fe; }
+                TouchArea {mouse-cursor:pointer; moved=>{root.choice=i;} clicked=>{root.respond(i);} }
+            }
+        }
+        Label {x:60*root.u; y:667*root.u; height:37*root.u; text:root.prompt ? "A / Enter    Select          B / Esc    Remind me tomorrow" : "A / Enter    Select         B / Esc    Close         X / P    "+(root.busy ? "Finish playback" : "Simulate playback")+"         Y / R    Reset preview"; color:#b1c3d6; font-size:17*root.u;}
+    }
+}
