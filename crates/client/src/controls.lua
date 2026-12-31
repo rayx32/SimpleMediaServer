@@ -6,6 +6,14 @@ local overlay = mp.create_osd_overlay('ass-events')
 local panel, rows, choice, message, until_time = nil, {}, 1, '', 0
 local position, duration, started, done = 0, 0, false, false
 local current_request = 0
+local track_dir = os.getenv('SM_TRACK_DIR')
+local sidecars, labels = {}, {}
+local manifest = track_dir and io.open(utils.join_path(track_dir,'sidecars.json'),'r')
+if manifest then
+    sidecars = utils.parse_json(manifest:read('*a')) or {}
+    manifest:close()
+    for _,file in ipairs(sidecars) do labels[file.path] = file.label end
+end
 local function clean(s)
     return tostring(s):gsub('[{}\\\r\n]', ' ')
 end
@@ -35,18 +43,52 @@ local function save()
         run({'save',tostring(position),tostring(duration),tostring(done)})
     end
 end
+local on_back
 local function close()
     current_request = current_request+1
-    panel=nil
+    panel, rows, on_back=nil, {}, nil
     message=''
     until_time=mp.get_time()+2
 end
-local function row(label,go)
-    rows[#rows+1] = {label=label,go=go}
+-- Preserve the episode prefix and language/extension without splitting UTF-8.
+local function shorten(s,limit)
+    if #s<=limit then return s end
+    local first=s:sub(1,limit-24):gsub('[\194-\244][\128-\191]*$','')
+    local last=s:sub(-20):gsub('^[\128-\191]+','')
+    return first..'…'..last
 end
-local function menu(s)
+local function row(label,go)
+    rows[#rows+1] = {label=shorten(label,76),go=go}
+end
+local function menu(s,back)
     current_request = current_request + 1
-    panel, rows, choice, message=s, {}, 1, ''
+    panel, rows, choice, message=shorten(s,54), {}, 1, ''
+    on_back=back
+end
+local function select_sub(id)
+    mp.set_property('sid',tostring(id))
+    if id~='no' then mp.set_property_bool('sub-visibility',true) end
+    close()
+end
+local function loaded_sub(path)
+    for _,t in ipairs(mp.get_property_native('track-list',{})) do
+        if t.type=='sub' and t['external-filename']==path then return t.id end
+    end
+end
+local function load_sub(path,title)
+    local id=loaded_sub(path)
+    if id then select_sub(id) return end
+    current_request=current_request+1
+    local request=current_request
+    tell('Loading subtitles…')
+    -- Attach first, then select only if the viewer is still waiting for it.
+    mp.command_native_async({'sub-add',path,'auto',title},function(ok)
+        if request~=current_request then return end
+        local added=ok and loaded_sub(path)
+        if not added then tell('Unable to load this subtitle') return end
+        select_sub(added)
+        tell('Subtitles added')
+    end)
 end
 local function download(hit)
     tell('Downloading subtitles…')
@@ -55,9 +97,7 @@ local function download(hit)
     run({'get',tostring(hit.id),hit.name},function(r,err)
         if current_request~=request then return end
         if not r then tell(err) return end
-        local ok=pcall(mp.commandv,'sub-add',r.path,'select',hit.name)
-        close()
-        tell(ok and 'Subtitles added' or 'Unable to load this subtitle')
+        load_sub(r.path,hit.name)
     end)
 end
 local function find(auto)
@@ -80,21 +120,98 @@ local function find(auto)
         end
     end)
 end
-local function tracks(kind)
-    menu(kind=='sub' and 'Subtitles' or 'Audio')
-    if kind=='sub' then
-        row('Find online',function() find(false) end)
-        row('Subtitles off',function() mp.set_property('sid','no') close() end)
-        row('Timing   − 0.1s',function() mp.commandv('add','sub-delay','-0.1') tell('Delay '..mp.get_property('sub-delay')..'s') end)
-        row('Timing   + 0.1s',function() mp.commandv('add','sub-delay','0.1') tell('Delay '..mp.get_property('sub-delay')..'s') end)
+local extensions={srt=true,ass=true,ssa=true,vtt=true,sub=true,idx=true,sup=true,smi=true}
+local function browse(dir,back)
+    local files=utils.readdir(dir,'files')
+    if not files then tell('Cannot open this folder') return end
+    local folders=utils.readdir(dir,'dirs') or {}
+    table.sort(files)
+    table.sort(folders)
+    local parent,name=utils.split_path(dir:gsub('[/\\]+$',''))
+    menu('Subtitle file   /   '..(name~='' and name or dir),back)
+    if parent~='' and parent~=dir then
+        row('↑   Parent folder',function() browse(parent,back) end)
     end
-    for _,track in ipairs(mp.get_property_native('track-list',{})) do
-        if track.type==kind then
-            local id=track.id
-            local label=(track.selected and '✓  ' or '')..(track.lang or '')..'  '..(track.title or track.codec or 'Track')..'   #'..id
-            row(label,function() mp.set_property(kind=='sub' and 'sid' or 'aid',tostring(id)) close() end)
+    for _,file in ipairs(files) do
+        local ext=file:lower():match('%.([^%.]+)$')
+        if extensions[ext] and file:sub(1,1)~='.' then
+            row(file,function() load_sub(utils.join_path(dir,file),file) end)
         end
     end
+    for _,folder in ipairs(folders) do
+        if folder:sub(1,1)~='.' then
+            row(folder..'/',function() browse(utils.join_path(dir,folder),back) end)
+        end
+    end
+    if #rows==0 then row('No subtitle files',back) end
+end
+local languages={
+    en='English',eng='English',es='Spanish',spa='Spanish',fr='French',fre='French',fra='French',
+    de='German',ger='German',deu='German',it='Italian',ita='Italian',pt='Portuguese',por='Portuguese',
+    nl='Dutch',dut='Dutch',nld='Dutch',ja='Japanese',jpn='Japanese',hi='Hindi',hin='Hindi',
+    si='Sinhala',sin='Sinhala',zh='Chinese',zho='Chinese',chi='Chinese',ko='Korean',kor='Korean',
+    ta='Tamil',tam='Tamil'
+}
+local function file_label(label)
+    return 'File   ·   '..label:gsub('^%a+',function(word)
+        return languages[word] or word:gsub('^%l',string.upper)
+    end)
+end
+local function tracks(kind)
+    menu(kind=='sub' and 'Subtitles' or 'Audio')
+    local list=mp.get_property_native('track-list',{})
+    if kind=='audio' then
+        for _,t in ipairs(list) do
+            if t.type=='audio' then
+                local label=(t.selected and '✓  ' or '')..(t.lang or '')..'  '..(t.title or t.codec or 'Track')..'   #'..t.id
+                row(label,function() mp.set_property('aid',tostring(t.id)) close() end)
+            end
+        end
+        return
+    end
+    local active=mp.get_property_number('sid')
+    row((not active and '✓  ' or '')..'Subtitles off',function() select_sub('no') end)
+    local loaded={}
+    for _,t in ipairs(list) do
+        if t.type=='sub' then
+            local path=t['external-filename']
+            local label=t.title or t.codec or 'Track'
+            if path then
+                loaded[path]=true
+                if track_dir and path:sub(1,#track_dir)==track_dir then
+                    label='Downloaded   ·   '..label
+                else
+                    label=file_label(labels[path] or label)
+                end
+            else
+                local lang=languages[t.lang] or t.lang
+                if lang and not label:lower():find(lang:lower(),1,true) then
+                    label=lang..'   ·   '..label
+                end
+                label='Embedded   ·   '..label
+                if t.forced then label=label..'   ·   Forced' end
+            end
+            row((active==t.id and '✓  ' or '')..label..'   #'..t.id,function() select_sub(t.id) end)
+            if active==t.id then choice=#rows end
+        end
+    end
+    for _,file in ipairs(sidecars) do
+        if not loaded[file.path] then
+            row(file_label(file.label),function() load_sub(file.path,file.label) end)
+        end
+    end
+    row('Browse subtitle files…',function()
+        local dir
+        if os.getenv('SM_TUNNEL_PORT') then
+            dir=os.getenv('HOME') or os.getenv('USERPROFILE') or mp.get_property('working-directory')
+        else
+            dir=utils.split_path(mp.get_property('path'))
+        end
+        browse(dir,function() tracks('sub') end)
+    end)
+    row('Find online',function() find(false) end)
+    row('Timing   − 0.1s',function() mp.commandv('add','sub-delay','-0.1') tell('Delay '..mp.get_property('sub-delay')..'s') end)
+    row('Timing   + 0.1s',function() mp.commandv('add','sub-delay','0.1') tell('Delay '..mp.get_property('sub-delay')..'s') end)
 end
 local function seek(n) mp.commandv('seek',tostring(n),'relative') end
 local function input(a)
@@ -115,9 +232,10 @@ local function input(a)
         return
     end
     if panel then
-        if a=='back' then close()
-        elseif a=='down' or a=='right' then choice=math.min(#rows,choice+1)
-        elseif a=='up' or a=='left' then choice=math.max(1,choice-1)
+        if a=='back' then (on_back or close)()
+        elseif a=='next' or a=='prev' then choice=math.max(1,math.min(#rows,choice+(a=='next' and 8 or -8)))
+        elseif a=='down' or a=='right' or a=='softer' then choice=math.min(#rows,choice+1)
+        elseif a=='up' or a=='left' or a=='louder' then choice=math.max(1,choice-1)
         elseif a=='ok' and rows[choice] then rows[choice].go() end
     elseif a=='ok' then mp.commandv('cycle','pause')
     elseif a=='back' then input('stop')
@@ -137,16 +255,19 @@ local function draw()
     overlay.res_x,overlay.res_y=width,720
     local lines={}
     local function text(x,y,s,size,selected)
-        lines[#lines+1]=string.format('{\\an7\\pos(%d,%d)\\fnDejaVu Sans\\fs%d\\bord3\\shad0\\1c&H%s&}%s',math.floor(x),math.floor(y),size,selected and 'BCE88C' or 'FFFFFF',clean(s))
+        lines[#lines+1]=string.format('{\\an7\\q2\\pos(%d,%d)\\fnDejaVu Sans\\fs%d\\bord3\\shad0\\1c&H%s&}%s',math.floor(x),math.floor(y),size,selected and 'BCE88C' or 'FFFFFF',clean(s))
     end
     if panel then
         lines[#lines+1]=string.format('{\\an7\\pos(0,0)\\bord0\\1c&H20150D&\\1a&H25&\\p1}m 0 0 l %d 0 %d 720 0 720',math.floor(width),math.floor(width))
         text(60,50,panel,39,true)
         local first=math.floor((math.max(1,choice)-1)/8)*8+1
         for i=first,math.min(#rows,first+7) do
-            text(60,135+(i-first)*55,(choice==i and '❯  ' or '    ')..rows[i].label,28,choice==i)
+            local y=135+(i-first)*55
+            if choice==i then text(60,y,'❯',28,true) end
+            text(94,y,rows[i].label,28,choice==i)
         end
-        text(60,647,'A   Select       B   Back       '..choice..' / '..#rows,23,false)
+        local paging=#rows>8 and 'LB / RB   Page       ' or ''
+        text(60,647,'A   Select       B   Back       '..paging..choice..' / '..#rows,23,false)
     elseif until_time>mp.get_time() or mp.get_property_bool('pause') then
         local fraction=math.min(1,position/math.max(1,duration))
         local function bar(x,color)
@@ -171,14 +292,14 @@ local function mouse()
     x,y=x*720/h,y*720/h
     if panel then
         local index=math.floor((choice-1)/8)*8+math.floor((y-122)/55)+1
-        if y>=610 then close() elseif rows[index] then choice=index input('ok') end
+        if y>=610 then input('back') elseif y>=122 and y<562 and rows[index] then choice=index input('ok') end
     elseif y>638 then
         if x<244 then input('ok') elseif x<515 then input('subs') elseif x<736 then input('audio') else input('stop') end
     elseif y>590 then mp.commandv('seek',100*math.min(1,math.max(0,(x-50)/(720*w/h-100))),'absolute-percent')
     else input('ok') end
 end
 mp.register_script_message('sm-input',input)
-for key,a in pairs({SPACE='ok',ENTER='ok',ESC='back',BS='back',s='subs',a='audio',q='stop',LEFT='left',RIGHT='right',UP='up',DOWN='down',PGUP='prev',PGDWN='next',F1='menu',MBTN_RIGHT='back',MBTN_BACK='back',WHEEL_UP='louder',WHEEL_DOWN='softer'}) do
+for key,a in pairs({SPACE='ok',ENTER='ok',ESC='back',BS='back',s='subs',S='subs',a='audio',A='audio',q='stop',LEFT='left',RIGHT='right',UP='up',DOWN='down',PGUP='prev',PGDWN='next',F1='menu',MBTN_RIGHT='back',MBTN_BACK='back',WHEEL_UP='louder',WHEEL_DOWN='softer'}) do
     local act=a
     mp.add_forced_key_binding(key,'sm-'..key,function() input(act) end)
 end
@@ -193,6 +314,7 @@ mp.register_event('file-loaded',function()
     started=true
     until_time=mp.get_time()+3
     if os.getenv('SM_AUTOSUB')=='yes' then
+        if #sidecars>0 then return end
         for _,t in ipairs(mp.get_property_native('track-list',{})) do if t.type=='sub' then return end end
         find(true)
     end

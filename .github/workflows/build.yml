@@ -16,8 +16,33 @@ env:
   RUSTUP_TOOLCHAIN: 1.100.1
 
 jobs:
+  mpv:
+    name: Check desktop mpv release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      pin: ${{ steps.latest.outputs.pin }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tests/mpv.py -v
+      - name: Select the latest stable mpv for both desktop downloads
+        id: latest
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pin=$(gh api repos/mpv-player/mpv/releases/latest | python3 packaging/mpv.py)
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
+          echo "$pin" | jq -r '"Selected mpv \(.version) for Windows and macOS."' >> "$GITHUB_STEP_SUMMARY"
+
   build:
     name: ${{ matrix.platform }}
+    needs: mpv
+    outputs:
+      appimage_mpv: ${{ steps.appimage.outputs.mpv }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -40,6 +65,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Pin mpv for this build
+        id: pin
+        if: runner.os != 'Linux' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        env:
+          MPV_PIN: ${{ needs.mpv.outputs.pin }}
+        run: |
+          test -n "$MPV_PIN"
+          printf '%s\n' "$MPV_PIN" > crates/client/mpv.json
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -62,6 +95,9 @@ jobs:
           target/release/simple-media-server version
           target/release/simple-media-client version
           target/release/simple-media version
+      - name: Download, verify and run the pinned mpv in a temporary directory
+        if: steps.pin.outcome == 'success'
+        run: cargo test --locked --release -p simple-media-client --lib install_release_mpv -- --ignored
       - name: Lint
         if: matrix.platform == 'linux-x64'
         run: cargo clippy --workspace --release --locked --all-targets -- -D warnings
@@ -92,6 +128,14 @@ jobs:
         run: |
           bash packaging/bundle-steamos.sh
           bash tests/steamos.sh dist/install-simple-media-steamos.sh target/release/simple-media
+      - name: Package and test the Linux AppImage
+        id: appimage
+        if: matrix.platform == 'linux-x64'
+        run: |
+          sudo apt-get install -y --no-install-recommends desktop-file-utils mpv
+          bash packaging/bundle-appimage.sh
+          bash tests/appimage.sh dist/simple-media-linux-x64.AppImage
+          echo "mpv=$(/usr/bin/mpv --no-config --version | awk 'NR == 1 {print $2}')" >> "$GITHUB_OUTPUT"
       - name: Package desktop binary
         if: matrix.platform != 'raspberry-pi-arm64'
         run: |
@@ -112,7 +156,7 @@ jobs:
   release:
     name: Publish tagged release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [mpv, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -120,6 +164,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.ref }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -130,8 +175,12 @@ jobs:
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+          MPV_VERSION: ${{ fromJSON(needs.mpv.outputs.pin).version }}
+          APPIMAGE_MPV: ${{ needs.build.outputs.appimage_mpv }}
         run: |
-          git for-each-ref --format='%(contents)' "refs/tags/$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          (cd "$GITHUB_WORKSPACE" && bash packaging/release-notes.sh "$GITHUB_REF_NAME") > "$RUNNER_TEMP/notes.md"
           test -s "$RUNNER_TEMP/notes.md"
-          sha256sum install-simple-media-{pi,steamos}.sh simple-media-{linux-x64,macos-arm64}.tar.gz simple-media{,-server,-client}-windows-x64.exe > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file "$RUNNER_TEMP/notes.md" ./*
+          sha256sum install-simple-media-{pi,steamos}.sh simple-media-linux-x64.AppImage \
+            simple-media-{linux-x64,macos-arm64}.tar.gz simple-media{,-server,-client}-windows-x64.exe > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Simple Media $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" ./*

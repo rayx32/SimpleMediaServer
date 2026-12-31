@@ -1,4 +1,4 @@
-//! A home shelf contains titles. A guide contains seasons of one show.
+//! Home shelves contain titles. Guides list a show's seasons or a movie's extras.
 //! All indices refer to the current library snapshot, with progress per video.
 use simple_media_shared::{Episode, MediaItem, Show};
 use std::collections::{HashMap, HashSet};
@@ -7,28 +7,19 @@ pub const PAGE: usize = 7;
 pub const GRID_COLUMNS: usize = 4;
 pub const GRID_PAGE: usize = GRID_COLUMNS * 3;
 const HOME_LIMIT: usize = 20;
-pub fn season_label(season: i64) -> String {
-    match season {
-        -2 => "Unmatched".into(),
-        -1 => "Extras".into(),
-        0 => "Specials".into(),
-        n => format!("Season {n}"),
-    }
+
+pub fn episode_count(episode: &Episode) -> usize {
+    1 + (episode.through - episode.number).max(0) as usize
 }
-pub fn episode_label(e: &Episode) -> String {
-    if e.season == -1 {
-        format!("S{}", e.number)
-    } else if e.season < 0 {
-        "?".into()
-    } else if e.through > e.number {
-        format!("{:02}–{:02}", e.number, e.through)
-    } else {
-        format!("{:02}", e.number)
-    }
+
+pub fn show<'a>(item: &MediaItem, shows: &'a HashMap<String, Show>) -> Option<&'a Show> {
+    shows.get(&item.episode.as_ref()?.series)
 }
-pub fn count(n: usize, label: &str) -> String {
-    format!("{n} {label}{}", if n == 1 { "" } else { "s" })
+
+pub fn title<'a>(item: &'a MediaItem, show: Option<&'a Show>) -> &'a str {
+    show.map_or(&item.title, |s| &s.title)
 }
+
 fn order(n: i64) -> (bool, i64) {
     (n <= 0, n.abs())
 }
@@ -46,6 +37,13 @@ pub struct Shelf {
     pub cursor: usize,
 }
 impl Shelf {
+    pub fn columns(&self) -> usize {
+        match self.section {
+            Section::Movies | Section::Tv => 7,
+            Section::Recent => 4,
+            Section::Search => 2,
+        }
+    }
     pub fn preview(&self) -> &[usize] {
         if self.section == Section::Search {
             &self.items
@@ -62,6 +60,13 @@ impl Shelf {
     pub fn start(&self, columns: usize) -> usize {
         self.cursor / columns * columns
     }
+    // Stay within the Home preview, even when Browse all has more titles.
+    pub fn next_page(&self) -> &[usize] {
+        let items = self.preview();
+        let columns = self.columns();
+        let start = (self.start(columns) + columns).min(items.len());
+        &items[start..(start + columns).min(items.len())]
+    }
 }
 
 pub struct Home {
@@ -71,6 +76,7 @@ pub struct Home {
     pub grid_cursor: Option<usize>,
     pub seasons: HashMap<String, usize>,
     pub episode_counts: HashMap<String, usize>,
+    pub extra_counts: HashMap<i64, usize>,
     pub covers: HashMap<String, usize>,
 }
 impl Home {
@@ -80,20 +86,17 @@ impl Home {
         let mut seasons = HashMap::<&str, HashSet<i64>>::new();
         let mut recent = vec![];
         let mut episode_counts = HashMap::<&str, usize>::new();
-        let title = |m: &MediaItem| {
-            m.episode
-                .as_ref()
-                .and_then(|e| shows.get(&e.series))
-                .map(|s| &s.title)
-                .unwrap_or(&m.title)
-                .to_lowercase()
-        };
+        let mut extra_counts = HashMap::new();
+        let sort_title = |m: &MediaItem| title(m, show(m, shows)).to_lowercase();
         for (i, item) in all.iter().enumerate() {
+            if let Some(extra) = &item.movie_extra {
+                *extra_counts.entry(extra.movie).or_default() += 1;
+                continue;
+            }
             if let Some(e) = &item.episode {
                 if e.season > 0 {
                     seasons.entry(&e.series).or_default().insert(e.season);
-                    *episode_counts.entry(&e.series).or_default() +=
-                        1 + (e.through - e.number).max(0) as usize;
+                    *episode_counts.entry(&e.series).or_default() += episode_count(e);
                 }
                 let cover = tv.entry(&e.series).or_insert(i);
                 let prev = &all[*cover];
@@ -114,7 +117,9 @@ impl Home {
             }
         }
         let sort = |items: &mut Vec<usize>| {
-            items.sort_by_cached_key(|&i| (!all[i].online, title(&all[i]), &all[i].year, all[i].id))
+            items.sort_by_cached_key(|&i| {
+                (!all[i].online, sort_title(&all[i]), &all[i].year, all[i].id)
+            })
         };
         let mut series = tv.values().copied().collect::<Vec<_>>();
         let shelf = |section, items| Shelf {
@@ -141,7 +146,7 @@ impl Home {
         } else {
             let query = search.to_lowercase();
             movies.extend(series);
-            movies.retain(|&i| title(&all[i]).contains(&query));
+            movies.retain(|&i| sort_title(&all[i]).contains(&query));
             sort(&mut movies);
             vec![shelf(Section::Search, movies)]
         };
@@ -153,6 +158,7 @@ impl Home {
             shelves,
             active,
             grid_cursor: None,
+            extra_counts,
             episode_counts: episode_counts
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v))
@@ -168,11 +174,7 @@ impl Home {
         if self.grid_cursor.is_some() {
             return GRID_COLUMNS;
         }
-        match self.shelves[self.active].section {
-            Section::Movies | Section::Tv => 7,
-            Section::Recent => 4,
-            Section::Search => 2,
-        }
+        self.shelves[self.active].columns()
     }
     pub fn current(&self) -> Option<usize> {
         let shelf = &self.shelves[self.active];
@@ -262,58 +264,81 @@ pub struct Season {
     pub items: Vec<usize>,
     pub cursor: usize,
 }
+
+// Both a list's cursor and the initial season follow the most recently played
+// video. Equal timestamps use the same tie break as the Recently Played shelf.
+fn last_played(all: &[MediaItem], items: impl Iterator<Item = usize>) -> usize {
+    items
+        .enumerate()
+        .filter(|&(_, i)| all[i].changed > 0)
+        .max_by_key(|&(_, i)| (all[i].changed, all[i].id))
+        .map_or(0, |(pos, _)| pos)
+}
+
+pub enum GuideSource {
+    Series(String),
+    Movie { id: i64, index: usize },
+}
 pub struct Guide {
-    pub series: String,
+    pub source: GuideSource,
     pub seasons: Vec<Season>,
     pub active: usize,
 }
 impl Guide {
+    pub fn extras(all: &[MediaItem], movie: i64) -> Option<Self> {
+        let index = all.iter().position(|m| m.id == movie)?;
+        Self::build(all, GuideSource::Movie { id: movie, index })
+    }
+
     pub fn open(all: &[MediaItem], series: &str) -> Option<Self> {
+        Self::build(all, GuideSource::Series(series.into()))
+    }
+
+    fn build(all: &[MediaItem], source: GuideSource) -> Option<Self> {
         let mut groups = HashMap::<i64, Vec<usize>>::new();
         for (i, m) in all.iter().enumerate() {
-            if let Some(e) = &m.episode {
-                if e.series == series {
-                    groups.entry(e.season).or_default().push(i);
-                }
+            let number = match &source {
+                GuideSource::Movie { id, .. } => m
+                    .movie_extra
+                    .as_ref()
+                    .filter(|x| x.movie == *id)
+                    .map(|_| -1),
+                GuideSource::Series(series) => m
+                    .episode
+                    .as_ref()
+                    .filter(|e| &e.series == series)
+                    .map(|e| e.season),
+            };
+            if let Some(n) = number {
+                groups.entry(n).or_default().push(i);
             }
         }
         if groups.is_empty() {
             return None;
         }
-        let mut seasons = vec![];
+        let mut seasons = Vec::with_capacity(groups.len());
         for (number, mut items) in groups {
-            items.sort_by_key(|&i| {
-                (
-                    all[i].episode.as_ref().unwrap().number,
-                    &all[i].title,
-                    all[i].id,
-                )
-            });
-            let cursor = items
-                .iter()
-                .enumerate()
-                .filter(|&(_, &i)| all[i].changed > 0)
-                .max_by_key(|&(_, &i)| (all[i].changed, all[i].id))
-                .map_or(0, |(pos, _)| pos);
+            match &source {
+                GuideSource::Movie { .. } => items.sort_by_cached_key(|&i| {
+                    (!all[i].online, all[i].title.to_lowercase(), all[i].id)
+                }),
+                GuideSource::Series(_) => items.sort_by_key(|&i| {
+                    let m = &all[i];
+                    (m.episode.as_ref().unwrap().number, &m.title, m.id)
+                }),
+            }
+            let cursor = last_played(all, items.iter().copied());
             seasons.push(Season {
                 number,
                 items,
                 cursor,
             });
         }
-        // Prefer season one, then the first season available, ahead of bonus content.
+        // Without history, prefer regular seasons ahead of bonus content.
         seasons.sort_by_key(|s| order(s.number));
-        let active = seasons
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| all[s.items[s.cursor]].changed > 0)
-            .max_by_key(|(_, s)| {
-                let m = &all[s.items[s.cursor]];
-                (m.changed, m.id)
-            })
-            .map_or(0, |(pos, _)| pos);
+        let active = last_played(all, seasons.iter().map(|s| s.items[s.cursor]));
         Some(Self {
-            series: series.into(),
+            source,
             seasons,
             active,
         })
@@ -334,7 +359,10 @@ impl Guide {
         self.active = (self.active + if right { 1 } else { n - 1 }) % n;
     }
     pub fn refresh(&self, all: &[MediaItem], selected_id: i64) -> Option<Self> {
-        let mut guide = Self::open(all, &self.series)?;
+        let mut guide = match &self.source {
+            GuideSource::Series(series) => Self::open(all, series)?,
+            GuideSource::Movie { id, .. } => Self::extras(all, *id)?,
+        };
         for (i, s) in guide.seasons.iter_mut().enumerate() {
             if let Some(pos) = s.items.iter().position(|&j| all[j].id == selected_id) {
                 guide.active = i;
@@ -378,6 +406,67 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn extras_belong_to_one_movie_and_keep_the_selection_after_refresh() {
+        let clip = |id, parent, changed| MediaItem {
+            movie_extra: Some(simple_media_shared::MovieExtra {
+                movie: parent,
+                category: "Featurette".into(),
+            }),
+            title: format!("Bonus {id}"),
+            ..movie(id, changed)
+        };
+        let mut items = [
+            movie(1, 10),
+            clip(4, 1, 24),
+            clip(3, 1, 0),
+            movie(2, 0),
+            clip(5, 2, 99),
+        ];
+        let home = Home::build(&items, &HashMap::new(), "");
+        assert_eq!(home.shelves[0].items, [0]);
+        assert_eq!(home.shelves[1].items, [0, 3]);
+        assert_eq!(home.extra_counts[&1], 2);
+        assert!(Home::build(&items, &HashMap::new(), "Bonus")
+            .current()
+            .is_none());
+        let mut guide = Guide::extras(&items, 1).unwrap();
+        assert_eq!(guide.season().items, [2, 1]);
+        assert_eq!(guide.current(), 1);
+        guide.select(0);
+        let selected = items[guide.current()].id;
+        items.rotate_left(1);
+        let next = guide.refresh(&items, selected).unwrap();
+        assert_eq!(items[next.current()].id, selected);
+        assert!(matches!(
+            next.source,
+            GuideSource::Movie { id: 1, index: 4 }
+        ));
+        assert!(guide.refresh(&items[..4], selected).is_none());
+    }
+
+    #[test]
+    fn tv_extras_keep_their_own_history_and_can_be_the_last_played_video() {
+        let mut items = [
+            episode("a", 1, 1, 21),
+            episode("a", -1, 2, 32),
+            episode("a", -1, 1, 0),
+        ];
+        let home = Home::build(&items, &HashMap::new(), "");
+        assert_eq!(home.shelves[0].items, [1]);
+        assert_eq!(home.shelves[2].items, [0]);
+        assert_eq!(home.episode_counts["a"], 1);
+        let mut guide = Guide::open(&items, "a").unwrap();
+        assert_eq!(guide.current(), 1);
+        assert_eq!(guide.season().items, [2, 1]);
+        guide.select(0);
+        let selected = items[guide.current()].id;
+        items.rotate_right(1);
+        let restored = guide.refresh(&items, selected).unwrap();
+        assert_eq!(items[restored.current()].id, selected);
+        assert_eq!(restored.season().number, -1);
+    }
+
     #[test]
     fn first_visit_opens_first_episode_and_keeps_extras_separate() {
         let items = [
@@ -444,6 +533,31 @@ mod tests {
         let search = Home::build(&items, &shows, "orB");
         assert_eq!(search.shelves.len(), 1);
         assert_eq!(search.current(), Some(1));
+    }
+    #[test]
+    fn home_pages_follow_the_cursor_and_stop_at_the_preview_limit() {
+        for section in [Section::Movies, Section::Tv, Section::Recent] {
+            let mut shelf = Shelf {
+                section,
+                items: (0..25).collect(),
+                cursor: 0,
+            };
+            let n = shelf.columns();
+            shelf.cursor = n - 1;
+            assert_eq!(shelf.next_page(), &shelf.items[n..2 * n]);
+            shelf.cursor = 2 * n - 1;
+            assert_eq!(
+                shelf.next_page(),
+                &shelf.items[2 * n..(3 * n).min(HOME_LIMIT)]
+            );
+            shelf.cursor = HOME_LIMIT - 1;
+            assert!(shelf.next_page().is_empty());
+            shelf.items.truncate(n + 1);
+            shelf.cursor = 0;
+            assert_eq!(shelf.next_page(), &[n]);
+            shelf.items.clear();
+            assert!(shelf.next_page().is_empty());
+        }
     }
     #[test]
     fn large_shelves_have_a_limited_preview_and_an_independent_grid() {

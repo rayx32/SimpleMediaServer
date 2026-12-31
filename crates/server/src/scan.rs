@@ -1,27 +1,23 @@
 use crate::{
     db::*,
+    filename::movie_title,
     storage::{self, Drive, Root},
 };
 use anyhow::{ensure, Result};
-use regex::Regex;
 use rusqlite::{params, OptionalExtension};
-use serde_json::{json, Value};
-use std::time::Instant;
+use serde_json::Value;
+use simple_media_shared::ScanStatus;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
     process::Command,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        LazyLock, Mutex,
-    },
+    sync::{LazyLock, Mutex},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use walkdir::WalkDir;
 
-pub static BUSY: AtomicBool = AtomicBool::new(false);
-pub static STATUS: Mutex<String> = Mutex::new(String::new());
+static PROGRESS: LazyLock<Mutex<ScanStatus>> = LazyLock::new(Mutex::default);
 // Refresh on each progress heartbeat. Expiry lets the scanner recover if
 // the player disappears without closing a session, including on another host.
 static PLAYING: Mutex<Option<(String, Instant)>> = Mutex::new(None);
@@ -41,60 +37,33 @@ pub fn playing() -> bool {
         .as_ref()
         .is_some_and(|(_, last)| last.elapsed() < Duration::from_secs(35))
 }
-fn status(t: String) {
-    *STATUS.lock().unwrap() = t
-}
-fn title(s: &str) -> (String, String) {
-    static TAG: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?i)\b((?:19|20)\d\d|2160p|1080p|720p|480p|bluray|webrip|web-dl|x26[45]|hevc)\b",
-        )
-        .unwrap()
-    });
-    let clean = s.replace(['.', '_'], " ");
-    if let Some(m) = TAG.find_iter(&clean).find(|m| m.start() > 0) {
-        let name = clean[..m.start()].trim_end_matches([' ', '(', '[', '-']);
-        if !name.is_empty() {
-            return (
-                name.into(),
-                if m.as_str().parse::<u16>().is_ok() {
-                    m.as_str().into()
-                } else {
-                    String::new()
-                },
-            );
-        }
-    }
-    (clean.trim().to_string(), String::new())
-}
-// Some libraries use a descriptive folder with a generic video name inside.
-fn movie_title(relative: &Path) -> (String, String) {
-    let stem = relative
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let (label, year) = title(stem);
-    let generic = matches!(
-        label.to_ascii_lowercase().as_str(),
-        "movie" | "video" | "main" | "film" | "title" | "feature"
-    ) || (stem.len() >= 12 && stem.chars().all(|c| c.is_ascii_hexdigit()));
-    if let Some(dir) = relative
-        .parent()
-        .and_then(|d| d.file_name())
-        .and_then(|s| s.to_str())
-    {
-        let folder = title(dir);
-        if generic || (!folder.1.is_empty() && year.is_empty()) {
-            return folder;
-        }
-    }
-    if generic {
-        ("Unidentified movie".into(), year)
-    } else {
-        (label, year)
-    }
+pub fn scanning() -> bool {
+    PROGRESS.lock().unwrap().scanning
 }
 
+pub fn state(db: &Db, local: bool) -> ScanStatus {
+    let queued = get(db, "scan_requested") == "yes";
+    let mut state = PROGRESS.lock().unwrap().clone();
+    state.playing = playing();
+    state.queued = queued;
+    if !local {
+        state.current.clear();
+        state.folder.clear();
+        if !state.status.is_empty() {
+            state.status = "Some folders could not be scanned".into();
+        }
+    }
+    if state.scanning {
+        state.status = if state.paused {
+            "Scan paused for playback".into()
+        } else if state.current.is_empty() {
+            "Scanning library".into()
+        } else {
+            format!("Scanning · {}", state.current)
+        };
+    }
+    state
+}
 fn probe(p: &Path) -> Value {
     let mut command = if cfg!(target_os = "linux") {
         let mut c = Command::new("timeout");
@@ -126,6 +95,7 @@ fn index(db: &Db, root: &Root, base: &Path) -> Result<()> {
     let mut found = HashSet::new();
     let mut clean = true;
     let mut skipped = 0;
+    let mut published = None::<Instant>;
     for entry in WalkDir::new(base)
         .follow_links(false)
         .into_iter()
@@ -163,6 +133,11 @@ fn index(db: &Db, root: &Root, base: &Path) -> Result<()> {
             skipped += 1;
             continue;
         };
+        {
+            let mut scan = PROGRESS.lock().unwrap();
+            scan.checked += 1;
+            scan.current = e.file_name().to_string_lossy().into_owned();
+        }
         found.insert(name.to_string());
         let Ok(meta) = e.metadata() else {
             clean = false;
@@ -183,8 +158,8 @@ fn index(db: &Db, root: &Root, base: &Path) -> Result<()> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some((id, old, online)) = prev {
-            if stamp == old {
+        if let Some((id, ref old, online)) = prev {
+            if &stamp == old {
                 if !online {
                     db.execute("UPDATE media SET online=1 WHERE id=?", [id])?;
                 }
@@ -192,14 +167,15 @@ fn index(db: &Db, root: &Root, base: &Path) -> Result<()> {
             }
         }
         while playing() {
+            PROGRESS.lock().unwrap().paused = true;
             thread::sleep(Duration::from_millis(600))
         }
+        PROGRESS.lock().unwrap().paused = false;
         if !p.exists() {
             clean = false;
             continue;
         }
         let (label, year) = movie_title(Path::new(name));
-        status(format!("Scanning · {label}"));
         let info = probe(p);
         let stream = &info["streams"][0];
         let duration = info["format"]["duration"]
@@ -220,9 +196,43 @@ fn index(db: &Db, root: &Root, base: &Path) -> Result<()> {
                 .map(|s| format!("local:{}", s.display()))
         })
         .unwrap_or_default();
-        db.execute("INSERT INTO media(root,relative,title,year,stamp,width,height,codec,duration,poster)
- VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root,relative) DO UPDATE SET stamp=excluded.stamp,width=excluded.width,height=excluded.height,codec=excluded.codec,duration=excluded.duration,online=1,poster=CASE WHEN excluded.poster='' THEN poster ELSE excluded.poster END",
- params![root.id,name,label,year,stamp,stream["width"].as_i64().unwrap_or_default(),stream["height"].as_i64().unwrap_or_default(),stream["codec_name"].as_str().unwrap_or(""),duration,cover])?;
+        let tx = db.unchecked_transaction()?;
+        let id = tx.query_row(
+            "INSERT INTO media(root,relative,title,year,stamp,width,height,codec,duration,poster)
+             VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root,relative) DO UPDATE SET
+             stamp=excluded.stamp,width=excluded.width,height=excluded.height,codec=excluded.codec,
+             duration=excluded.duration,online=1,
+             poster=CASE WHEN excluded.poster='' THEN poster ELSE excluded.poster END
+             RETURNING id",
+            params![
+                root.id,
+                name,
+                label,
+                year,
+                stamp,
+                stream["width"].as_i64().unwrap_or_default(),
+                stream["height"].as_i64().unwrap_or_default(),
+                stream["codec_name"].as_str().unwrap_or(""),
+                duration,
+                cover
+            ],
+            |r| r.get(0),
+        )?;
+        if root.kind == "Movies" {
+            crate::movie_extras::pending(&tx, id, Path::new(name))?;
+        }
+        tx.commit()?;
+        if prev.is_none() {
+            PROGRESS.lock().unwrap().added += 1;
+            // Publish the first show immediately, then in small batches.
+            // Use the same grouping and guide rules as the final pass.
+            if root.kind == "TV"
+                && published.is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+            {
+                crate::tv::index(db)?;
+                published = Some(Instant::now());
+            }
+        }
     }
     if clean && base.is_dir() {
         let mut q = db.prepare("SELECT id,relative FROM media WHERE root=? AND online=1")?;
@@ -244,9 +254,16 @@ fn index(db: &Db, root: &Root, base: &Path) -> Result<()> {
     );
     Ok(())
 }
-pub fn run(db: &Db, ds: &[Drive]) -> Result<()> {
+fn scan_folders(db: &Db, ds: &[Drive]) -> Result<String> {
     let mut errors = vec![];
-    for r in storage::roots(db)? {
+    let roots = storage::roots(db)?;
+    PROGRESS.lock().unwrap().folders = roots.len();
+    for r in roots {
+        {
+            let mut scan = PROGRESS.lock().unwrap();
+            scan.folder = r.name.clone();
+            scan.current.clear();
+        }
         match storage::location(&r, ds) {
             Ok(p) if p.is_dir() => {
                 if let Err(e) = index(db, &r, &p) {
@@ -262,10 +279,48 @@ pub fn run(db: &Db, ds: &[Drive]) -> Result<()> {
             }
         }
     }
+    {
+        let mut scan = PROGRESS.lock().unwrap();
+        scan.folder.clear();
+        scan.current = "Grouping shows and movie extras".into();
+    }
+    crate::movie_extras::index(db)?;
     crate::tv::index(db)?;
-    let msg = errors.join(" · ");
+    Ok(errors.join(" · "))
+}
+
+pub fn run(db: &Db, ds: &[Drive]) -> Result<()> {
+    run_scan(db, ds, false)
+}
+
+fn run_scan(db: &Db, ds: &[Drive], requested: bool) -> Result<()> {
+    *PROGRESS.lock().unwrap() = ScanStatus {
+        scanning: true,
+        ..Default::default()
+    };
+    // Become visible as running before consuming the queued flag. A request
+    // submitted while walking the library stays queued for the next pass.
+    let result = if requested {
+        set(db, "scan_requested", "no")
+    } else {
+        Ok(())
+    }
+    .and_then(|_| scan_folders(db, ds));
+    let msg = match &result {
+        Ok(warnings) => warnings.clone(),
+        Err(error) => error.to_string(),
+    };
+    {
+        let mut scan = PROGRESS.lock().unwrap();
+        scan.scanning = false;
+        scan.finished = true;
+        scan.paused = false;
+        scan.current.clear();
+        scan.folder.clear();
+        scan.status.clone_from(&msg);
+    }
     set(db, "status", &msg)?;
-    status(msg);
+    result?;
     Ok(())
 }
 pub fn worker() -> Result<()> {
@@ -275,9 +330,6 @@ pub fn worker() -> Result<()> {
     let mut mounts = String::new();
     loop {
         let due = tick == 0 || get(&db, "scan_requested") == "yes";
-        if due {
-            set(&db, "scan_requested", "no")?;
-        }
         // Recheck mount changes promptly. lsblk also catches unmounted USB devices.
         let current = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         let mount_changed = mounts != current;
@@ -302,11 +354,9 @@ pub fn worker() -> Result<()> {
                 .map(|d| (d.uuid.clone(), d.mount.clone()))
                 .collect::<HashMap<_, _>>();
             if due || last != now || tick % 1800 == 0 {
-                BUSY.store(true, Ordering::Relaxed);
-                if let Err(e) = run(&db, &ds) {
-                    status(e.to_string())
+                if let Err(e) = run_scan(&db, &ds, due) {
+                    eprintln!("Library scan: {e}");
                 }
-                BUSY.store(false, Ordering::Relaxed);
             }
             last = now;
         }
@@ -314,26 +364,6 @@ pub fn worker() -> Result<()> {
         tick += 1;
     }
 }
-pub fn state() -> Value {
-    json!({"scanning":BUSY.load(Ordering::Relaxed),"status":STATUS.lock().unwrap().clone(),"playing":playing()})
-}
 pub fn request(db: &Db) -> Result<()> {
     set(db, "scan_requested", "yes")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn names() {
-        assert_eq!(
-            title("The.Movie_(2022)_1080p"),
-            ("The Movie".into(), "2022".into())
-        );
-        assert_eq!(title("1917 (2019)").0, "1917");
-        assert_eq!(
-            movie_title(Path::new("Moon Trip (2009)/video.mkv")),
-            ("Moon Trip".into(), "2009".into())
-        );
-    }
 }

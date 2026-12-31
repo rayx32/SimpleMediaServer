@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Simple Media
+Comment=Browse and play movies and TV shows
+Exec=simple-media
+Icon=simple-media
+Terminal=false
+Categories=AudioVideo;Player;Video;

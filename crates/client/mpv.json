@@ -1,0 +1,11 @@
+{
+  "version": "0.42.0",
+  "windows": {
+    "build": "x86_64-w64-mingw32-full",
+    "sha256": "c7d4ff6a67dd33659f71d81efa56335fea2213c7522fd67235f3abf0d9ea1dbd"
+  },
+  "macos": {
+    "build": "macos-15-arm",
+    "sha256": "be1b8d2445e6880860869c080b8710dee189721f1fa4689840db6a2c10d7be69"
+  }
+}

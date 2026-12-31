@@ -165,6 +165,9 @@ pub fn location(root: &Root, ds: &[Drive]) -> Result<PathBuf> {
     under(Path::new(m), Path::new(&root.path))
 }
 pub fn file(db: &Db, id: i64) -> Result<PathBuf> {
+    Ok(file_with_root(db, id)?.0)
+}
+pub fn file_with_root(db: &Db, id: i64) -> Result<(PathBuf, PathBuf)> {
     let (rid, name): (i64, String) =
         db.query_row("SELECT root,relative FROM media WHERE id=?", [id], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -181,7 +184,7 @@ pub fn file(db: &Db, id: i64) -> Result<PathBuf> {
     let base = location(&root, &ds).context("Library offline")?;
     let p = under(&base, Path::new(&name)).context("Movie unavailable")?;
     ensure!(p.is_file(), "Movie unavailable");
-    Ok(p)
+    Ok((p, base))
 }
 pub fn browse(db: &Db, name: &str) -> Result<Value> {
     let (base, mut children) = if name.is_empty() {

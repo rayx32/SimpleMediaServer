@@ -2,7 +2,10 @@
 mod api;
 mod art;
 mod catalog;
+mod labels;
+mod mpv;
 mod player;
+mod scan;
 mod ui;
 slint::include_modules!();
 

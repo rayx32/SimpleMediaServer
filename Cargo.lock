@@ -3988,7 +3988,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simple-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "simple-media-client",
@@ -3997,22 +3997,25 @@ dependencies = [
 
 [[package]]
 name = "simple-media-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gilrs",
  "image",
+ "ring",
  "serde",
  "serde_json",
  "simple-media-shared",
  "slint",
  "slint-build",
+ "tempfile",
  "ureq",
+ "which",
 ]
 
 [[package]]
 name = "simple-media-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4022,6 +4025,7 @@ dependencies = [
  "serde",
  "serde_json",
  "simple-media-shared",
+ "strsim",
  "tiny_http",
  "ureq",
  "urlencoding",
@@ -4030,7 +4034,7 @@ dependencies = [
 
 [[package]]
 name = "simple-media-shared"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4364,6 +4368,12 @@ checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
 dependencies = [
  "float-cmp",
 ]
+
+[[package]]
+name = "strsim"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "strum"
@@ -5408,6 +5418,15 @@ dependencies = [
  "naga-types",
  "raw-window-handle",
  "static_assertions",
+]
+
+[[package]]
+name = "which"
+version = "8.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 // Authenticated loopback API. For a second machine, forward only this port over SSH.
-use crate::{commands, db::*, online, scan, storage};
+use crate::{commands, db::*, online, scan, sidecars, storage};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use simple_media_shared::Command;
@@ -128,7 +128,7 @@ fn route(req: &mut Request, service: &Service) -> Result<ResponseBox> {
             }
         }
         (&Method::Get, ["v1", "items"]) => Ok(reply(200, json!(items(&db, false)?))),
-        (&Method::Get, ["v1", "status"]) => Ok(reply(200, scan::state())),
+        (&Method::Get, ["v1", "status"]) => Ok(reply(200, json!(scan::state(&db, local)))),
         (&Method::Get | &Method::Head, ["v1", "files", id, "stream"]) => {
             stream(req, &db, id.parse()?)
         }
@@ -140,6 +140,12 @@ fn route(req: &mut Request, service: &Service) -> Result<ResponseBox> {
                 .with_header(header("Content-Type", "image/jpeg"))
                 .boxed(),
         ),
+        (&Method::Get | &Method::Head, ["v1", "items", id, "sidecars", track]) => {
+            let file = sidecars::open(&db, id.parse()?, track.parse()?)?;
+            Ok(Response::from_file(file)
+                .with_header(header("Content-Type", "application/octet-stream"))
+                .boxed())
+        }
         (&Method::Get, ["v1", "items", id, "subtitles", file]) => {
             let n: i64 = file.parse()?;
             ensure!(

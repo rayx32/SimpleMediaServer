@@ -5,7 +5,7 @@ use simple_media_shared::{path, Command as Op, Playback, Session};
 use std::{
     env, fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command},
 };
 
@@ -28,7 +28,7 @@ impl Drop for ActiveSession {
     }
 }
 impl Player {
-    pub fn start(api: &Api, id: i64, resume: bool) -> Result<Self> {
+    pub fn start(api: &Api, id: i64, resume: bool, executable: &Path) -> Result<Self> {
         let play: Playback = api.send(Op::Play { id })?;
         let sid = play.session;
         ensure!(
@@ -64,7 +64,22 @@ impl Player {
         };
         let script = dir.join("controls.lua");
         fs::write(&script, include_str!("controls.lua"))?;
-        let mut cmd = Command::new(env::var_os("SIMPLE_MEDIA_MPV").unwrap_or_else(|| "mpv".into()));
+        // mpv opens additional tracks only when selected. Remote playback uses
+        // the same authenticated origin as the video, never a supplied URL.
+        let sidecars: Vec<_> = play
+            .sidecars
+            .into_iter()
+            .filter_map(|track| {
+                let source = if api.remote {
+                    api.url(&format!("items/{id}/sidecars/{}", track.id))
+                } else {
+                    track.local_file?
+                };
+                Some(json!({"path":source,"label":track.label}))
+            })
+            .collect();
+        fs::write(dir.join("sidecars.json"), serde_json::to_vec(&sidecars)?)?;
+        let mut cmd = Command::new(executable);
         cmd.args([
             "--no-config",
             "--fullscreen",
@@ -73,7 +88,7 @@ impl Player {
             "--no-osc",
             "--no-ytdl",
             "--no-input-default-bindings",
-            "--sub-auto=fuzzy",
+            "--sub-auto=exact",
             "--no-load-scripts",
             "--no-resume-playback",
             "--no-save-position-on-quit",
@@ -103,9 +118,7 @@ impl Player {
             cmd.arg(format!("--include={}", path(&headers)?));
         }
         cmd.arg("--").arg(movie);
-        let child = cmd
-            .spawn()
-            .context("Could not start mpv. Check that it is installed.")?;
+        let child = cmd.spawn().context("Could not start mpv.")?;
         Ok(Self {
             child,
             ipc,

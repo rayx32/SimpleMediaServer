@@ -77,16 +77,19 @@ pub fn text(v: &Value, k: &str) -> Result<String> {
 }
 pub fn items(db: &Db, local: bool) -> Result<Vec<MediaItem>> {
     let mut q = db.prepare(
-        "SELECT m.id,coalesce(e.title,m.title),m.year,coalesce(e.summary,m.overview),duration,pos,watched,width,height,codec,online,
-                poster<>'',backdrop<>'',m.root,CASE WHEN ? THEN relative END,
-                kind,added,changed,art_rev,tmdb,e.series,e.season,e.number,e.through,e.verified
+        "SELECT m.id,coalesce(e.title,x.title,m.title),m.year,coalesce(e.summary,m.overview),m.duration,m.pos,m.watched,m.width,m.height,m.codec,m.online,
+                m.poster<>'',m.backdrop<>'',m.root,CASE WHEN ? THEN m.relative END,
+                kind,m.added,m.changed,m.art_rev,m.tmdb,e.series,e.season,e.number,e.through,e.verified,
+                x.movie,coalesce(CASE WHEN x.checked_tmdb=parent.tmdb THEN x.tmdb_category END,x.category)
          FROM media m JOIN roots r ON m.root=r.id LEFT JOIN tv_episodes e ON e.media=m.id
-         WHERE r.kind='Movies' OR e.media IS NOT NULL
-         ORDER BY coalesce(e.title,m.title) COLLATE NOCASE",
+         LEFT JOIN movie_extras x ON x.media=m.id LEFT JOIN media parent ON parent.id=x.movie
+         WHERE (r.kind='Movies' AND (x.media IS NULL OR x.movie IS NOT NULL)) OR e.media IS NOT NULL
+         ORDER BY coalesce(e.title,x.title,m.title) COLLATE NOCASE",
     )?;
     let list = q
         .query_map([local], |r| {
-            Ok(MediaItem {
+            let mut item = MediaItem {
+                movie_extra: None,
                 episode: if let Some(series) = r.get::<_, Option<String>>(20)? {
                     Some(Episode {
                         series,
@@ -118,7 +121,21 @@ pub fn items(db: &Db, local: bool) -> Result<Vec<MediaItem>> {
                 changed: r.get(17)?,
                 rev: r.get(18)?,
                 tmdb: r.get(19)?,
-            })
+            };
+            // An old scan may have matched a bonus clip to an unrelated film.
+            if let Some(movie) = r.get(25)? {
+                item.movie_extra = Some(simple_media_shared::MovieExtra {
+                    movie,
+                    category: r.get(26)?,
+                });
+                item.kind = "Extras".into();
+                item.tmdb = 0;
+                item.year.clear();
+                item.overview.clear();
+                item.poster = false;
+                item.backdrop = false;
+            }
+            Ok(item)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(list)

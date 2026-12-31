@@ -13,8 +13,24 @@ use std::{
 type Key = (i64, i64, &'static str);
 type Pixels = SharedPixelBuffer<Rgb8Pixel>;
 
-// At most 12 grid cards plus room for the selected episode and nearby artwork.
-const CAPACITY: usize = 20;
+pub enum ArtworkState {
+    Loading,
+    Missing,
+    Ready(Image),
+}
+
+impl ArtworkState {
+    pub fn image(self) -> Option<Image> {
+        match self {
+            Self::Ready(image) => Some(image),
+            _ => None,
+        }
+    }
+}
+
+// 14 posters, 4 episode stills and their fallbacks, a backdrop and at most
+// one upcoming page. Keep them together so preloading cannot evict visible art.
+const CAPACITY: usize = 32;
 fn thumbnail(path: &Path, kind: &str) -> Option<Pixels> {
     let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let mut limits = Limits::default();
@@ -67,19 +83,25 @@ impl Artwork {
             ready,
         }
     }
-    pub fn image(&self, id: i64, revision: i64, kind: &'static str) -> Option<Image> {
+    pub fn load(&self, id: i64, revision: i64, kind: &'static str) -> ArtworkState {
         let key = (id, revision, kind);
         let mut cache = self.cached.borrow_mut();
         if let Some(i) = cache.iter().position(|entry| entry.0 == key) {
             let entry = cache.remove(i).unwrap();
             cache.push_front(entry);
-            return cache[0].1.clone();
+            return cache[0]
+                .1
+                .clone()
+                .map_or(ArtworkState::Missing, ArtworkState::Ready);
         }
         let mut pending = self.pending.borrow_mut();
         if !pending.contains(&key) && self.request.try_send(key).is_ok() {
             pending.insert(key);
         }
-        None
+        ArtworkState::Loading
+    }
+    pub fn idle(&self) -> bool {
+        self.pending.borrow().is_empty()
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;

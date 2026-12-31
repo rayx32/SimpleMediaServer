@@ -73,6 +73,12 @@ pub struct Show {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+pub struct MovieExtra {
+    pub movie: i64,
+    pub category: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Episode {
     pub series: String,
     pub season: i64,
@@ -85,6 +91,9 @@ pub struct Episode {
 pub struct MediaItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode: Option<Episode>,
+    /// Main feature's media ID for a movie extra. Playback stays per file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movie_extra: Option<MovieExtra>,
     pub id: i64,
     pub title: String,
     pub year: String,
@@ -118,6 +127,38 @@ pub struct Library {
     pub preferences: Value,
 }
 
+/// Lightweight /v1/status response. Older servers only report the first
+/// three fields. File and folder names are restricted to the local client.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScanStatus {
+    pub scanning: bool,
+    pub playing: bool,
+    pub status: String,
+    pub queued: bool,
+    pub paused: bool,
+    pub finished: bool,
+    pub folders: usize,
+    pub folder: String,
+    pub current: String,
+    pub checked: usize,
+    pub added: usize,
+}
+
+impl ScanStatus {
+    pub fn active(&self) -> bool {
+        self.scanning || self.queued
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Sidecar {
+    pub id: u64,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_file: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Playback {
     pub session: String,
@@ -125,6 +166,8 @@ pub struct Playback {
     pub position: f64,
     pub local_file: Option<String>,
     pub subtitles: Vec<i64>,
+    #[serde(default)]
+    pub sidecars: Vec<Sidecar>,
     pub auto_subs: bool,
 }
 

@@ -20,6 +20,16 @@ CREATE TABLE IF NOT EXISTS tracks(
  name TEXT,PRIMARY KEY(media,stamp,file)
 );
 
+-- Keep playback history and original metadata on the media row. Pending
+-- extras have no movie until all the files in the folder have been scanned.
+CREATE TABLE IF NOT EXISTS movie_extras(
+ media INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+ movie INTEGER REFERENCES media(id) ON DELETE CASCADE,
+ title TEXT NOT NULL, category TEXT NOT NULL,
+ checked_tmdb INTEGER NOT NULL DEFAULT 0, tmdb_category TEXT, next_lookup INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS extras_by_movie ON movie_extras(movie);
+
 -- TV identity and provider metadata are independent of file stamps and progress.
 CREATE TABLE IF NOT EXISTS tv_shows(
  key TEXT PRIMARY KEY, title TEXT NOT NULL, year TEXT NOT NULL, guide TEXT,

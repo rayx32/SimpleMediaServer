@@ -9,9 +9,15 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+which = "8"
 gilrs = "0.11"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-2"] }
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+ring = "0.17"
+tempfile = "3"
+
 [build-dependencies]
+serde_json.workspace = true
 slint-build = "=1.19.1"

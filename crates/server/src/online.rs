@@ -1,5 +1,11 @@
-use crate::{db::*, scan};
+mod artwork;
+mod movies;
+pub(crate) mod tmdb;
+
+use crate::{db::*, movie_extras, scan, title_match};
 use anyhow::{bail, ensure, Context, Result};
+pub(crate) use artwork::cache_artwork;
+
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::{fs, thread, time::Duration};
@@ -8,7 +14,7 @@ use urlencoding::encode;
 pub(crate) fn client() -> Agent {
     Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(16)))
-        .user_agent("SimpleMedia v0.1.0")
+        .user_agent(concat!("SimpleMedia v", env!("CARGO_PKG_VERSION")))
         .max_redirects(0)
         .build()
         .into()
@@ -21,54 +27,23 @@ fn service_error(e: ureq::Error) -> anyhow::Error {
         _ => "Provider unavailable. Check the connection and credentials.",
     })
 }
-fn tmdb(db: &Db, route: &str) -> Result<Value> {
-    let key = get(db, "tmdb");
-    ensure!(!key.is_empty(), "Set your TMDB key in Online services");
-    let url = format!("https://api.themoviedb.org/3/{route}");
-    let req = client().get(&url);
-    let req = if key.len() == 32 {
-        req.query("api_key", &key)
-    } else {
-        req.header("Authorization", format!("Bearer {key}"))
-    };
-    Ok(req.call().map_err(service_error)?.body_mut().read_json()?)
-}
-pub fn search(db: &Db, name: &str, year: &str) -> Result<Value> {
-    let result = tmdb(
-        db,
-        &format!("search/movie?query={}&year={}", encode(name), encode(year)),
-    )?;
-    Ok(Value::Array(result["results"].as_array().context("Invalid TMDB result")?.iter().take(12).map(|r|json!({"title":r["title"],"id":r["id"],"year":r["release_date"].as_str().unwrap_or("").get(..4).unwrap_or("")})).collect()))
-}
 fn art(id: i64, key: &str, name: &str, width: &str) -> Result<String> {
-    ensure!(
-        key.starts_with('/')
-            && key[1..]
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.')
-            && key.ends_with(".jpg"),
-        "No image"
-    );
+    let url = tmdb::image_url(key, width).context("No image")?;
     let file = format!("{name}-{id}.jpg");
     let dest = data().join("cache").join(&file);
-    if !dest.exists() {
-        let bytes = client()
-            .get(format!("https://image.tmdb.org/t/p/{width}{key}"))
-            .call()
-            .map_err(service_error)?
-            .body_mut()
-            .with_config()
-            .limit(6_000_000)
-            .read_to_vec()?;
-        ensure!(bytes.starts_with(&[255, 216, 255]), "Invalid artwork");
-        let temp = dest.with_extension(token());
-        fs::write(&temp, &bytes)?;
-        fs::rename(temp, dest)?;
-    }
+    cache_artwork(&dest, &url)?;
     Ok(file)
 }
 pub fn apply(db: &Db, item: i64, id: i64, manual: bool) -> Result<()> {
-    let row = tmdb(db, &format!("movie/{id}"))?;
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM movie_extras WHERE media=?)",
+            [item],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "Choose the main movie to identify its extras"
+    );
+    let row = tmdb::get_json(db, &format!("movie/{id}"))?;
     let cover = art(
         id,
         row["poster_path"].as_str().unwrap_or(""),
@@ -83,10 +58,39 @@ pub fn apply(db: &Db, item: i64, id: i64, manual: bool) -> Result<()> {
         "w1280",
     )
     .unwrap_or_default();
-    db.execute("UPDATE media SET title=?,overview=?,year=?,tmdb=?,poster=CASE WHEN poster LIKE 'local:%' THEN poster ELSE ? END,backdrop=?,art_rev=art_rev+1 WHERE id=? AND (tmdb=0 OR ?)",
- params![text(&row,"title")?,row["overview"].as_str().unwrap_or(""),row["release_date"].as_str().unwrap_or("").get(..4).unwrap_or(""),id,cover,back,item,manual])?;
+    db.execute("UPDATE media SET title=?,overview=?,year=?,tmdb=?,poster=CASE WHEN poster LIKE 'local:%' THEN poster ELSE ? END,backdrop=?,art_rev=art_rev+1 WHERE id=? AND (tmdb=0 OR ?) AND id NOT IN (SELECT media FROM movie_extras)",
+ params![text(&row,"title")?,row["overview"].as_str().unwrap_or(""),title_match::year(&row["release_date"]),id,cover,back,item,manual])?;
     Ok(())
 }
+// Keep previous guides available until a complete replacement is ready.
+pub fn queue_tv_matches(db: &Db) -> Result<()> {
+    db.execute("UPDATE tv_shows SET next_lookup=0
+        WHERE (guide IS NULL OR json_extract(guide,'$.show.source') LIKE 'https://www.tvmaze.com/shows/%')
+        AND next_lookup>0 AND title<>'Unidentified series'", [])?;
+    Ok(())
+}
+
+pub fn retry_unmatched(db: &Db) -> Result<()> {
+    const MOVIE_VERSION: &str = "1";
+    let tx = db.unchecked_transaction()?;
+    if get(&tx, "movie_match_version") != MOVIE_VERSION {
+        tx.execute(
+            "UPDATE media SET next_lookup=0 WHERE tmdb=0 AND next_lookup>0
+             AND root IN (SELECT id FROM roots WHERE kind='Movies')
+             AND id NOT IN (SELECT media FROM movie_extras)",
+            [],
+        )?;
+        set(&tx, "movie_match_version", MOVIE_VERSION)?;
+    }
+    const TV_VERSION: &str = "2";
+    if get(&tx, "tv_match_version") != TV_VERSION {
+        queue_tv_matches(&tx)?;
+        set(&tx, "tv_match_version", TV_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn worker() -> Result<()> {
     let db = open()?;
     loop {
@@ -94,26 +98,40 @@ pub fn worker() -> Result<()> {
         if get(&db, "tmdb").is_empty() || scan::playing() {
             continue;
         }
-        let row=db.query_row("SELECT m.id,m.title,m.year FROM media m JOIN roots r ON r.id=m.root WHERE tmdb=0 AND kind='Movies' AND online=1 AND next_lookup<unixepoch() ORDER BY next_lookup LIMIT 1",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
-        if let Some((item, name, year)) = row {
+        if let Some(id) = movie_extras::next_lookup(&db)? {
+            let result = tmdb::get_json(&db, &format!("movie/{id}/videos"))
+                .and_then(|videos| movie_extras::apply_videos(&db, id, &videos));
+            if let Err(e) = result {
+                eprintln!("TMDB videos: {e}");
+                db.execute("UPDATE movie_extras SET next_lookup=unixepoch()+300 WHERE movie IN (SELECT id FROM media WHERE tmdb=?)", [id])?;
+            }
+            continue;
+        }
+        let row = db
+            .query_row(
+                "SELECT m.id,m.title,m.year,m.relative FROM media m JOIN roots r ON r.id=m.root
+             WHERE tmdb=0 AND kind='Movies' AND online=1 AND next_lookup<unixepoch()
+               AND m.id NOT IN (SELECT media FROM movie_extras)
+             ORDER BY next_lookup LIMIT 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((item, name, year, relative)) = row {
             db.execute(
                 "UPDATE media SET next_lookup=unixepoch()+86400 WHERE id=?",
                 [item],
             )?;
-            let result = search(&db, &name, &year).and_then(|v| {
-                let mut matching = v.as_array().unwrap().iter().filter(|m| {
-                    m["title"].as_str().unwrap_or("").to_lowercase() == name.to_lowercase()
-                        && (year.is_empty() || m["year"] == year)
-                });
-                if let Some(r) = matching.next() {
-                    if matching.next().is_none() {
-                        apply(
-                            &db,
-                            item,
-                            r["id"].as_i64().context("Missing TMDB ID")?,
-                            false,
-                        )?
-                    }
+            let result = movies::identify(&db, &name, &year, &relative).and_then(|id| {
+                if let Some(id) = id {
+                    apply(&db, item, id, false)?;
                 }
                 Ok(())
             });
@@ -177,7 +195,7 @@ fn login(db: &Db) -> Result<String> {
 }
 pub fn verify(db: &Db, which: &str) -> Result<()> {
     if which == "tmdb" {
-        tmdb(db, "configuration")?;
+        tmdb::get_json(db, "configuration")?;
     } else if login(db)?.is_empty() {
         os(db, "infos/languages", None, "")?;
     }
@@ -185,7 +203,9 @@ pub fn verify(db: &Db, which: &str) -> Result<()> {
 }
 pub fn subtitles(db: &Db, id: i64) -> Result<Value> {
     let (title, year, tid): (String, String, i64) =
-        db.query_row("SELECT coalesce(s.title,m.title),m.year,m.tmdb FROM media m LEFT JOIN tv_episodes e ON e.media=m.id LEFT JOIN tv_shows s ON s.key=e.series WHERE m.id=?", [id], |r| {
+        db.query_row("SELECT coalesce(s.title,x.title,m.title),CASE WHEN x.media IS NULL THEN m.year ELSE '' END,CASE WHEN x.media IS NULL THEN m.tmdb ELSE 0 END
+            FROM media m LEFT JOIN tv_episodes e ON e.media=m.id LEFT JOIN tv_shows s ON s.key=e.series
+            LEFT JOIN movie_extras x ON x.media=m.id WHERE m.id=?", [id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
     let mut lang = get(db, "language");
@@ -290,4 +310,54 @@ pub fn download(db: &Db, id: i64, n: i64, name: &str) -> Result<()> {
     }
     db.execute("INSERT OR REPLACE INTO tracks(media,stamp,file,name) SELECT id,stamp,?,? FROM media WHERE id=?",params![n,name,id])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrading_requeues_unmatched_titles_and_legacy_guides_once() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(
+            "INSERT INTO roots(id,path,kind,name) VALUES (1,'a','Movies','Movies'),(2,'b','TV','TV');
+             INSERT INTO media(id,root,relative,title,year,stamp,tmdb,next_lookup) VALUES
+             (1,1,'film.mp4','Film','2024','v1',0,500),
+             (2,1,'edited.mp4','Edited','2024','v1',10,500),
+             (3,1,'Extras/clip.mp4','Clip','2024','v1',0,500),
+             (4,2,'episode.mp4','Episode','2024','v1',0,500);
+             INSERT INTO tv_shows(key,title,year,guide,next_lookup) VALUES
+             ('found','Matched','2020','{\"show\":{\"source\":\"https://www.themoviedb.org/tv/37\"}}',500),
+             ('old','Legacy','2019','{\"show\":{\"source\":\"https://www.tvmaze.com/shows/73/legacy\"}}',500),('missing','Missing','2021',NULL,500),
+             ('unknown','Unidentified series','',NULL,500);
+             INSERT INTO movie_extras(media,movie,title,category) VALUES(3,1,'Clip','Extra');",
+        )?;
+        retry_unmatched(&db)?;
+        let due = || {
+            db.query_row(
+                "SELECT group_concat(id) FROM media WHERE next_lookup=0",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+        };
+        let due_tv = || {
+            db.query_row(
+                "SELECT group_concat(key) FROM (SELECT key FROM tv_shows WHERE next_lookup=0 ORDER BY key)",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+        };
+        assert_eq!(due()?.as_deref(), Some("1"));
+        assert_eq!(due_tv()?.as_deref(), Some("missing,old"));
+        db.execute("UPDATE media SET next_lookup=600 WHERE id=1", [])?;
+        db.execute(
+            "UPDATE tv_shows SET next_lookup=600 WHERE key IN ('missing','old')",
+            [],
+        )?;
+        retry_unmatched(&db)?;
+        assert_eq!(due()?, None);
+        assert_eq!(due_tv()?, None);
+        Ok(())
+    }
 }

@@ -1,13 +1,21 @@
-use crate::catalog::{self, Guide, Home, Section, GRID_COLUMNS, GRID_PAGE, PAGE};
-use crate::{api::Api, art::Artwork, player::Player, Rail, Theatre, Tile};
+use crate::catalog::{self, Guide, GuideSource, Home, Section, GRID_COLUMNS, GRID_PAGE, PAGE};
+use crate::{
+    api::{Api, Update},
+    art::{Artwork, ArtworkState},
+    labels::{self, clock, count, episode_label, progress, season_label},
+    mpv,
+    player::Player,
+    scan::{Scan, ScanMenu},
+    Rail, Theatre, Tile,
+};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use simple_media_shared::Show;
-use simple_media_shared::{Admin, Library, MediaItem, SECRET_KEYS};
-use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use simple_media_shared::{Admin, Library, MediaItem, Show, SECRET_KEYS};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::collections::HashMap;
 use std::{
     cell::RefCell,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc,
     thread,
@@ -24,18 +32,58 @@ fn switch(v: bool) -> &'static str {
         "Off"
     }
 }
-fn progress(m: &MediaItem) -> f32 {
-    (m.pos / m.duration.max(1.)).clamp(0., 1.) as f32
+// Keep the original library identity with the results, even if a refresh
+// changes the current selection before an asynchronous search finishes.
+enum MatchTarget {
+    Movie(i64),
+    Series(String),
 }
-fn clock(s: f64) -> String {
-    let n = s as i64;
-    if n >= 3600 {
-        format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60)
-    } else {
-        format!("{}:{:02}", n / 60, n % 60)
+
+impl MatchTarget {
+    fn for_item(item: &MediaItem) -> Self {
+        match &item.episode {
+            Some(e) => Self::Series(e.series.clone()),
+            None => Self::Movie(item.id),
+        }
+    }
+
+    fn search(&self, title: String) -> Admin {
+        match self {
+            Self::Movie(_) => Admin::Search { title },
+            Self::Series(_) => Admin::FindShow { title },
+        }
+    }
+
+    fn apply(&self, provider_id: i64) -> (Admin, &'static str) {
+        match self {
+            Self::Movie(id) => (
+                Admin::Apply {
+                    id: *id,
+                    tmdb: provider_id,
+                },
+                "Artwork and description updated",
+            ),
+            Self::Series(series) => (
+                Admin::MatchShow {
+                    series: series.clone(),
+                    provider_id,
+                },
+                "Series and episode guide updated",
+            ),
+        }
     }
 }
+
+enum TaskResult {
+    Matches(MatchTarget, Vec<Value>),
+    Message(&'static str),
+    MpvInstalled(Result<PathBuf>),
+}
+
 struct Menu {
+    match_target: Option<MatchTarget>,
+    play_after_install: Option<(i64, bool)>,
+    scan: Option<ScanMenu>,
     title: String,
     desc: String,
     rows: Vec<Row>,
@@ -143,7 +191,8 @@ struct Ui {
     artwork: Artwork,
     preferences: Value,
     status: String,
-    polling: Option<mpsc::Receiver<Result<Option<Library>>>>,
+    scan: Scan,
+    polling: Option<mpsc::Receiver<Result<Update>>>,
     all: Vec<MediaItem>,
     shows: HashMap<String, Show>,
     home: Home,
@@ -158,9 +207,10 @@ struct Ui {
     mode: &'static str,
     changed: Option<u64>,
     last_poll: Instant,
-    pending: Option<mpsc::Receiver<Result<Value>>>,
+    pending: Option<mpsc::Receiver<Result<TaskResult>>>,
     pad: Option<gilrs::Gilrs>,
     repeat: Option<(&'static str, Instant)>,
+    last_wheel: Option<(SharedString, Instant)>,
     axis: [i8; 3],
 }
 impl Ui {
@@ -170,6 +220,9 @@ impl Ui {
     }
     fn menu(&mut self, t: &str, d: &str, rows: Vec<Row>) {
         self.stack.push(Menu {
+            match_target: None,
+            play_after_install: None,
+            scan: None,
             title: t.into(),
             desc: d.into(),
             rows,
@@ -229,22 +282,22 @@ impl Ui {
     }
     fn season_menu(&mut self) {
         let Some(guide) = &self.guide else { return };
+        let GuideSource::Series(series) = &guide.source else {
+            return;
+        };
         let active = guide.active;
         let rows = guide
             .seasons
             .iter()
             .map(|s| {
-                let count = s
+                let total = s
                     .items
                     .iter()
-                    .map(|&i| {
-                        let e = self.all[i].episode.as_ref().unwrap();
-                        1 + (e.through - e.number).max(0) as usize
-                    })
+                    .map(|&i| catalog::episode_count(self.all[i].episode.as_ref().unwrap()))
                     .sum();
                 row(
-                    catalog::season_label(s.number),
-                    catalog::count(count, if s.number < 0 { "video" } else { "episode" }),
+                    season_label(s.number),
+                    count(total, if s.number < 0 { "video" } else { "episode" }),
                     "season",
                     s.number,
                 )
@@ -252,7 +305,7 @@ impl Ui {
             .collect();
         let show = self
             .shows
-            .get(&guide.series)
+            .get(series)
             .map(|s| s.title.clone())
             .unwrap_or_default();
         self.menu("Choose season", &show, rows);
@@ -267,10 +320,22 @@ impl Ui {
     }
     fn reload(&mut self) -> Result<()> {
         self.polling = None;
-        if let Some(snapshot) = self.api.library(None)? {
+        let update = self.api.poll(None, false)?;
+        if let Some(scan) = update.scan {
+            self.scan.update(scan);
+        }
+        if let Some(snapshot) = update.library {
             self.apply(snapshot);
         }
         Ok(())
+    }
+    fn scan_menu(&self) -> bool {
+        self.stack.last().is_some_and(|m| m.scan.is_some())
+    }
+    fn scan_requested(&mut self) {
+        self.scan.requested();
+        self.polling = None;
+        self.refresh(false);
     }
     fn refresh(&mut self, force: bool) {
         if !force && self.polling.is_some() {
@@ -280,9 +345,10 @@ impl Ui {
         self.polling = Some(rx);
         let api = self.api.clone();
         let since = if force { None } else { self.changed };
+        let watch = self.scan.state.active() || self.scan_menu();
         self.last_poll = Instant::now();
         thread::spawn(move || {
-            let _ = tx.send(api.library(since));
+            let _ = tx.send(api.poll(since, watch));
         });
     }
     fn apply(&mut self, snapshot: Library) {
@@ -296,6 +362,7 @@ impl Ui {
             }
         }
         self.changed = Some(snapshot.revision);
+        self.scan.catalog(&snapshot.items, &snapshot.shows);
         self.all = snapshot.items;
         self.shows = snapshot.shows;
         self.preferences = snapshot.preferences;
@@ -312,25 +379,34 @@ impl Ui {
             .and_then(|e| self.home.covers.get(&e.series))
             .map_or(m, |&i| &self.all[i])
     }
-    fn art(&self, m: &MediaItem) -> Option<Image> {
+    fn art(&self, m: &MediaItem) -> ArtworkState {
         let m = self.cover(m);
         let key = if m.backdrop {
             "backdrop"
         } else if m.poster {
             "poster"
         } else {
-            return None;
+            return ArtworkState::Missing;
         };
-        self.artwork.image(m.id, m.rev, key)
+        self.artwork.load(m.id, m.rev, key)
+    }
+    fn render_scan(&self, w: &Theatre) {
+        let (heading, detail) = if self.stack.is_empty() || self.scan_menu() {
+            self.scan.banner().unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        w.set_scan_heading(heading.into());
+        w.set_scan_detail(detail.into());
     }
     fn render(&self, w: &Theatre) {
+        self.render_scan(w);
         w.set_note(if self.until > Instant::now() {
             self.note.clone().into()
         } else {
             SharedString::new()
         });
         w.set_pointer(self.mode == "mouse");
-        w.set_has_art(false);
         let mut tiles = vec![];
         if let Some(e) = &self.entry {
             w.set_screen("typing".into());
@@ -355,15 +431,46 @@ impl Ui {
         } else if let Some(p) = self.stack.last() {
             w.set_screen("menu".into());
             w.set_heading(p.title.clone().into());
-            w.set_summary(p.synopsis.clone().into());
-            w.set_meta(p.desc.clone().into());
+            let mut summary = p.synopsis.clone();
+            let mut desc = p.desc.clone();
+            match p.scan {
+                Some(ScanMenu::Libraries) => desc = self.scan.summary(&self.status),
+                Some(ScanMenu::Folder(id)) => {
+                    summary = self.scan.folders.get(&id).map_or_else(
+                        || {
+                            if self.scan.state.active() {
+                                "Checking for videos…".into()
+                            } else {
+                                "No videos available. Check the folder and drive.".into()
+                            }
+                        },
+                        |folder| folder.details(),
+                    );
+                }
+                None => {}
+            }
+            w.set_summary(summary.into());
+            w.set_meta(desc.into());
             w.set_focus_index((p.i % 6) as i32);
             tiles = p
                 .rows
                 .iter()
                 .skip(page(p.i, 6))
                 .take(6)
-                .map(|r| empty(&r.0, &r.1))
+                .map(|r| {
+                    if r.2 == "folder" {
+                        let label =
+                            r.3.parse::<i64>()
+                                .ok()
+                                .and_then(|id| self.scan.folders.get(&id))
+                                .map_or_else(
+                                    || format!("{}   ·   0 available", r.1),
+                                    |f| f.label(&r.1),
+                                );
+                        return empty(&r.0, &label);
+                    }
+                    empty(&r.0, &r.1)
+                })
                 .collect();
             w.set_footer(
                 format!(
@@ -386,28 +493,84 @@ impl Ui {
     fn render_library(&self, w: &Theatre) -> Vec<Tile> {
         w.set_focus_index(self.focus);
         w.set_gamepad(self.mode == "pad");
-        if let Some(guide) = &self.guide {
-            return self.render_episodes(w, guide);
+        let grid = self.home.grid_cursor;
+        let featured = grid.is_none() && self.search.is_empty();
+        if featured || self.guide.is_some() {
+            // Keep the outgoing picture until the selected title has resolved.
+            // Other artwork finishing in the background must not clear it.
+            let feature = match self.guide.as_ref().map(|g| &g.source) {
+                Some(GuideSource::Movie { index, .. }) => Some(&self.all[*index]),
+                _ => self.current(),
+            };
+            match feature.map_or(ArtworkState::Missing, |m| self.art(m)) {
+                ArtworkState::Ready(image) => w.set_backdrop(image),
+                ArtworkState::Missing => w.set_backdrop(Default::default()),
+                ArtworkState::Loading => {}
+            }
         }
+        if let Some(guide) = &self.guide {
+            return self.render_guide(w, guide);
+        }
+        // Never carry a previous show's still into a newly opened guide.
+        w.set_still(Default::default());
         w.set_screen("home".into());
         w.set_searching(!self.search.is_empty());
-        let grid = self.home.grid_cursor;
         w.set_grid(grid.is_some());
-        let columns = self.home.columns();
-        w.set_columns(columns as i32);
-        let shelf = &self.home.shelves[self.home.active];
-        let recent = shelf.section == Section::Recent;
-        let featured = grid.is_none() && self.search.is_empty();
+        let active = self.home.active;
+        let shelves = &self.home.shelves;
         if featured {
-            self.render_feature(w, recent);
-            w.set_section_counts(ModelRc::new(VecModel::from(
-                self.home
-                    .shelves
-                    .iter()
-                    .map(|s| s.items.len() as i32)
-                    .collect::<Vec<_>>(),
-            )));
+            self.render_feature(w, shelves[active].section == Section::Recent);
         }
+        // Home keeps one page per nonempty shelf. Search and Browse all use
+        // a single rail without changing the stored Home scroll position.
+        let rails = shelves
+            .iter()
+            .enumerate()
+            .filter(|(i, shelf)| *i == active || (featured && !shelf.items.is_empty()))
+            .map(|(i, _)| self.render_rail(i, grid, featured))
+            .collect::<Vec<_>>();
+        if featured {
+            let row = rails
+                .iter()
+                .position(|rail| rail.section == active as i32)
+                .unwrap_or_default();
+            w.set_active_row(row as i32);
+            // Prepare one local image at a time, only after visible requests.
+            // Paging itself reuses the same cache and never waits for decoding.
+            if !self.api.remote {
+                let shelf = &shelves[active];
+                let recent = shelf.section == Section::Recent;
+                for &i in shelf.next_page() {
+                    if !self.artwork.idle() {
+                        break;
+                    }
+                    self.card_picture(&self.all[i], recent, !recent);
+                }
+            }
+        }
+        w.set_rails(ModelRc::new(VecModel::from(rails)));
+        w.set_empty_action(
+            if self.home.current().is_some() {
+                ""
+            } else if !self.search.is_empty() {
+                "Search again"
+            } else if self.api.remote {
+                "Remote settings"
+            } else {
+                "Add folder"
+            }
+            .into(),
+        );
+        vec![]
+    }
+    fn render_rail(&self, index: usize, grid: Option<usize>, featured: bool) -> Rail {
+        let shelf = &self.home.shelves[index];
+        let columns = if grid.is_some() {
+            GRID_COLUMNS
+        } else {
+            shelf.columns()
+        };
+        let recent = shelf.section == Section::Recent;
         let label = match shelf.section {
             Section::Recent => "Recently Played".to_string(),
             Section::Movies => "Movies".to_string(),
@@ -427,35 +590,27 @@ impl Ui {
             .take(limit)
             .map(|&i| self.card(&self.all[i], recent, featured && !recent))
             .collect::<Vec<_>>();
-        w.set_rail(Rail {
+        Rail {
             label: label.into(),
-            section: self.home.active as i32,
+            section: index as i32,
+            columns: columns as i32,
             total: items.len() as i32,
             full_count: shelf.items.len() as i32,
             start: start as i32,
             cursor: grid.unwrap_or(shelf.cursor) as i32,
             cards: ModelRc::new(VecModel::from(cards)),
-        });
-        w.set_empty_action(
-            if self.home.current().is_some() {
-                ""
-            } else if !self.search.is_empty() {
-                "Search again"
-            } else if self.api.remote {
-                "Remote settings"
-            } else {
-                "Add folder"
-            }
-            .into(),
-        );
-        vec![]
+        }
     }
     fn render_feature(&self, w: &Theatre, recent: bool) {
         let Some(m) = self.current() else {
             w.set_heading("Your library".into());
             w.set_meta("".into());
             w.set_summary(
-                if self.api.remote {
+                if self.scan.state.active() {
+                    "Movies and shows will appear here as the scan finds them."
+                } else if self.scan.state.finished && self.scan.state.folders > 0 {
+                    "No videos available. Check the scan result in Settings → Libraries."
+                } else if self.api.remote {
                     "Connect to your server to see your movies and shows."
                 } else {
                     "Add a movie or TV folder to start building your library."
@@ -464,101 +619,42 @@ impl Ui {
             );
             return;
         };
-        if let Some(image) = self.art(m) {
-            w.set_backdrop(image);
-            w.set_has_art(true);
-        }
-        let mut heading = &m.title;
-        let mut summary = &m.overview;
-        let mut meta = vec![];
-        if let Some(episode) = &m.episode {
-            if let Some(show) = self.shows.get(&episode.series) {
-                heading = &show.title;
-                if recent {
-                    meta.push(if episode.season < 0 {
-                        catalog::season_label(episode.season)
-                    } else {
-                        format!("S{} E{}", episode.season, catalog::episode_label(episode))
-                    });
-                    meta.push(m.title.clone());
-                    if summary.is_empty() {
-                        summary = &show.overview;
-                    }
-                } else {
-                    summary = &show.overview;
-                    meta.push(show.year.clone());
-                    if let Some(&n) = self.home.seasons.get(&episode.series) {
-                        meta.push(catalog::count(n, "season"));
-                    }
-                    if let Some(&n) = self.home.episode_counts.get(&episode.series) {
-                        meta.push(catalog::count(n, "episode"));
-                    }
-                    meta.push(show.genres.clone());
-                }
-            }
-        } else {
-            meta.push(m.year.clone());
-            if m.duration > 0. {
-                meta.push(format!("{} min", (m.duration / 60.).round() as u32));
-            }
-            if m.height > 0 {
-                meta.push(if m.width >= 3800 {
-                    "4K".into()
-                } else {
-                    format!("{}p", m.height)
-                });
-            }
-        }
-        if !m.online {
-            meta.push("Offline".into());
-        } else if (recent || m.episode.is_none()) && m.pos >= 1. {
-            meta.push(format!("Resume at {}", clock(m.pos)));
-        }
-        meta.retain(|s| !s.is_empty());
-        w.set_heading(heading.as_str().into());
-        w.set_summary(summary.as_str().into());
-        w.set_meta(meta.join("   ·   ").into());
+        let text = labels::home(
+            &self.home,
+            m,
+            catalog::show(m, &self.shows),
+            recent,
+            labels::Layout::Feature,
+        );
+        w.set_heading(text.title.into());
+        w.set_summary(text.summary.into());
+        w.set_meta(text.details.into());
     }
-    fn card(&self, m: &MediaItem, recent: bool, poster: bool) -> Tile {
-        let mut label = m.title.clone();
-        let mut details = vec![];
-        if let Some(e) = &m.episode {
-            if let Some(show) = self.shows.get(&e.series) {
-                label = show.title.clone();
-                if !recent {
-                    details.push(show.year.clone());
-                }
-            }
-            if recent {
-                details.push(if e.season < 0 {
-                    catalog::season_label(e.season)
-                } else {
-                    format!("S{} E{}", e.season, catalog::episode_label(e))
-                });
-                details.push(m.title.clone());
-            } else if let Some(&n) = self.home.seasons.get(&e.series) {
-                details.push(catalog::count(n, "season"));
-            }
-        } else {
-            details.push(m.year.clone());
-            if m.duration > 0. {
-                details.push(format!("{} min", (m.duration / 60.).round() as u32));
-            }
-        }
-        details.retain(|s| !s.is_empty());
+    fn card_picture(&self, m: &MediaItem, recent: bool, poster: bool) -> Option<slint::Image> {
         let cover = self.cover(m);
-        let pic = if poster && cover.poster {
-            self.artwork.image(cover.id, cover.rev, "poster")
+        if poster && cover.poster {
+            self.artwork.load(cover.id, cover.rev, "poster").image()
         } else if recent && m.episode.as_ref().is_some_and(|e| e.verified) {
             self.artwork
-                .image(m.id, m.rev, "still")
-                .or_else(|| self.art(m))
+                .load(m.id, m.rev, "still")
+                .image()
+                .or_else(|| self.art(m).image())
         } else {
-            self.art(m)
-        };
+            self.art(m).image()
+        }
+    }
+    fn card(&self, m: &MediaItem, recent: bool, poster: bool) -> Tile {
+        let text = labels::home(
+            &self.home,
+            m,
+            catalog::show(m, &self.shows),
+            recent,
+            labels::Layout::Card,
+        );
+        let pic = self.card_picture(m, recent, poster);
         Tile {
-            label: label.into(),
-            detail: details.join("  ·  ").into(),
+            label: text.title.into(),
+            detail: text.details.into(),
             progress: if recent || m.episode.is_none() {
                 progress(m)
             } else {
@@ -570,53 +666,32 @@ impl Ui {
             ..Default::default()
         }
     }
-    fn render_episodes(&self, w: &Theatre, guide: &Guide) -> Vec<Tile> {
+    fn render_guide(&self, w: &Theatre, guide: &Guide) -> Vec<Tile> {
         let season = guide.season();
         let m = &self.all[guide.current()];
-        let e = m.episode.as_ref().unwrap();
-        w.set_screen("episodes".into());
-        w.set_section(
-            self.shows
-                .get(&guide.series)
-                .map_or("TV", |s| &s.title)
-                .into(),
-        );
-        w.set_season(catalog::season_label(season.number).into());
+        let (screen, heading) = match &guide.source {
+            GuideSource::Series(series) => (
+                "episodes",
+                self.shows.get(series).map_or("TV", |s| s.title.as_str()),
+            ),
+            GuideSource::Movie { index, .. } => ("extras", self.all[*index].title.as_str()),
+        };
+        w.set_screen(screen.into());
+        w.set_section(heading.into());
+        w.set_season(season_label(season.number).into());
         w.set_counter(format!("{}  /  {}", season.cursor + 1, season.items.len()).into());
-        w.set_has_still(false);
-        if let Some(img) = self.art(m) {
-            w.set_backdrop(img);
-            w.set_has_art(true)
-        }
-        if e.verified {
-            if let Some(img) = self.artwork.image(m.id, m.rev, "still") {
-                w.set_still(img);
-                w.set_has_still(true);
-            }
-        }
-        let mut labels = vec![if e.season >= 0 {
-            format!("Episode {}", catalog::episode_label(e))
+        let still = if m.episode.as_ref().is_some_and(|e| e.verified) {
+            self.artwork.load(m.id, m.rev, "still")
         } else {
-            catalog::season_label(e.season)
-        }];
-        if m.duration > 0. {
-            labels.push(format!("{} min", (m.duration / 60.).round() as u32));
-        }
-        if m.height > 0 {
-            labels.push(if m.width >= 3800 {
-                "4K".into()
-            } else {
-                format!("{}p", m.height)
-            })
-        }
-        if m.watched {
-            labels.push("Watched".into())
-        }
-        if !m.online {
-            labels.push("Offline".into())
+            ArtworkState::Missing
+        };
+        match still {
+            ArtworkState::Ready(image) => w.set_still(image),
+            ArtworkState::Missing => w.set_still(Default::default()),
+            ArtworkState::Loading => {}
         }
         w.set_heading(m.title.clone().into());
-        w.set_meta(labels.join("   ·   ").into());
+        w.set_meta(labels::guide(m, season.number).into());
         w.set_summary(m.overview.clone().into());
         w.set_primary(if !m.online {
             "Check drive".into()
@@ -625,31 +700,39 @@ impl Ui {
         } else {
             "Play".into()
         });
-        w.set_footer(if self.mode=="pad" {
-            "A   Play / Resume       ← →   Season       View   Options       B   Back       LB / RB   Page"
+        let seasons = if m.episode.is_some() {
+            "       ← →   Season"
         } else {
-            "Enter   Play / Resume       ← →   Season       I   Options       Esc   Back       PgUp / PgDn   Page"
+            ""
+        };
+        w.set_footer(if self.mode=="pad" {
+            format!("A   Play / Resume{seasons}       View   Options       B   Back       LB / RB   Page")
+        } else {
+            format!("Enter   Play / Resume{seasons}       I   Options       Esc   Back       PgUp / PgDn   Page")
         }.into());
         season
             .items
             .iter()
+            .enumerate()
             .skip(page(season.cursor, PAGE))
             .take(PAGE)
-            .map(|&i| {
+            .map(|(pos, &i)| {
                 let item = &self.all[i];
                 let detail = if !item.online {
                     "Offline".into()
                 } else if item.watched {
                     "Watched".into()
-                } else if item.duration > 0. {
-                    format!("{} min", (item.duration / 60.).round() as u32)
                 } else {
-                    String::new()
+                    labels::duration(item).unwrap_or_default()
                 };
                 Tile {
                     label: item.title.clone().into(),
                     detail: detail.into(),
-                    number: catalog::episode_label(item.episode.as_ref().unwrap()).into(),
+                    number: item
+                        .episode
+                        .as_ref()
+                        .map_or_else(|| format!("{:02}", pos + 1), episode_label)
+                        .into(),
                     progress: progress(item),
                     ..Default::default()
                 }
@@ -692,16 +775,9 @@ impl Ui {
         for r in self.api.roots()? {
             rows.push(row(r.name, r.kind, "folder", r.id))
         }
-        let status = self.status.clone();
-        self.menu(
-            "Libraries",
-            if status.is_empty() {
-                "Choose a folder to manage it."
-            } else {
-                &status
-            },
-            rows,
-        );
+        self.menu("Libraries", "", rows);
+        self.stack.last_mut().unwrap().scan = Some(ScanMenu::Libraries);
+        self.refresh(false);
         Ok(())
     }
     fn drives(&mut self) -> Result<()> {
@@ -799,7 +875,7 @@ impl Ui {
             "Enter credentials once. Stored on this device in the private library database.",
             vec![
                 row(
-                    "TV guides and artwork",
+                    "TV guides and artwork from TMDB",
                     switch(pref["tvLookup"] == true),
                     "toggle",
                     "tvLookup",
@@ -850,10 +926,15 @@ impl Ui {
                     .cloned()
                     .context("Series unavailable")?;
                 if !self.api.remote {
-                    options.push(row("Identify series", "TVmaze", "type", "showmatch"));
+                    options.push(row("Identify series", "TMDB", "type", "match"));
                 }
                 options.push(row("Back", "", "back", ""));
-                let source = if show.source.is_empty() {
+                let source = if show.source.is_empty()
+                    && !self.api.remote
+                    && self.preferences["tmdb"] == false
+                {
+                    "Set a TMDB key in Settings → Online services to get episode guides."
+                } else if show.source.is_empty() {
                     "Series information unavailable"
                 } else {
                     &show.source
@@ -868,6 +949,9 @@ impl Ui {
             options.push(row("Resume", clock(pos), "resume", id))
         }
         options.push(row("Play from beginning", "▶", "restart", id));
+        if let Some(&n) = self.home.extra_counts.get(&id) {
+            options.push(row("Extras", count(n, "video"), "extras", id));
+        }
         let subtitle = if self.api.remote {
             options.push(row("Refresh library", "Sync", "remote", ""));
             "Network stream".to_string()
@@ -875,11 +959,11 @@ impl Ui {
             if let Some(e) = &m.episode {
                 options.push(row(
                     "Choose correct episode",
-                    "TVmaze",
+                    "Episode guide",
                     "identify",
                     e.series.clone(),
                 ));
-            } else {
+            } else if m.movie_extra.is_none() {
                 options.push(row("Find artwork and synopsis", "TMDB", "type", "match"));
                 options.push(row(
                     "Edit movie title",
@@ -905,8 +989,10 @@ impl Ui {
                         .get(&e.series)
                         .map(|s| s.title.as_str())
                         .unwrap_or("TV"),
-                    catalog::season_label(e.season)
+                    season_label(e.season)
                 )
+            } else if let Some(extra) = &m.movie_extra {
+                extra.category.clone()
             } else {
                 m.year.clone()
             }
@@ -935,12 +1021,34 @@ impl Ui {
             }
             return self.drives();
         }
-        self.player = Some(Player::start(&self.api, m.id, resume)?);
+        if let Some(executable) = mpv::find()? {
+            return self.play(m.id, resume, &executable);
+        }
+        let op = if resume {
+            "install-resume"
+        } else {
+            "install-restart"
+        };
+        self.menu(
+            "Playback needs mpv",
+            mpv::description()?,
+            vec![
+                row("Install and play", "On this device", op, m.id),
+                row("Cancel", "", "back", ""),
+            ],
+        );
+        Ok(())
+    }
+    fn play(&mut self, id: i64, resume: bool, executable: &Path) -> Result<()> {
+        self.player = Some(Player::start(&self.api, id, resume, executable)?);
         self.stack.clear();
         self.info("Starting playback…");
         Ok(())
     }
-    fn task(&mut self, job: impl FnOnce(&Api) -> Result<Value> + Send + 'static) -> Result<()> {
+    fn task(
+        &mut self,
+        job: impl FnOnce(&Api) -> Result<TaskResult> + Send + 'static,
+    ) -> Result<()> {
         ensure!(self.pending.is_none(), "Working on the previous request…");
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
@@ -1026,11 +1134,11 @@ impl Ui {
                 })?;
                 self.stack.clear();
                 self.search_for(String::new());
-                self.info("Folder added. Scanning in the background…");
+                self.scan_requested();
             }
             "scan" => {
                 self.api.change(Admin::Scan)?;
-                self.info("Scan queued");
+                self.scan_requested();
             }
             "folder" => {
                 let r = self
@@ -1043,10 +1151,11 @@ impl Ui {
                     &label,
                     &r.path,
                     vec![
-                        row("Scan library", "Rescan", "scan", ""),
+                        row("Scan for changes", "All folders", "scan", ""),
                         row("Remove folder", "Keep files on disk", "confirm", s),
                     ],
-                )
+                );
+                self.stack.last_mut().unwrap().scan = Some(ScanMenu::Folder(r.id));
             }
             "confirm" => self.menu(
                 "Remove from library?",
@@ -1062,6 +1171,12 @@ impl Ui {
                 self.library()?;
                 self.reload()?;
             }
+            "extras" => {
+                let guide = Guide::extras(&self.all, s.parse()?).context("Extras unavailable")?;
+                self.stack.pop();
+                self.guide = Some(guide);
+                self.focus_card();
+            }
             "season" => {
                 let number = s.parse::<i64>()?;
                 let guide = self.guide.as_mut().context("Show unavailable")?;
@@ -1072,19 +1187,6 @@ impl Ui {
                     .context("Season unavailable")?;
                 self.stack.pop();
                 self.focus_card();
-            }
-            "applyshow" => {
-                let (key, id) = s.rsplit_once('/').context("No match")?;
-                let series = key.to_string();
-                let provider_id = id.parse()?;
-                self.task(move |api| {
-                    api.change(Admin::MatchShow {
-                        series,
-                        provider_id,
-                    })?;
-                    Ok(json!({"message":"Series and episode guide updated"}))
-                })?;
-                self.stack.clear();
             }
             "identify" => {
                 let id = self.current().context("Episode unavailable")?.id;
@@ -1120,20 +1222,35 @@ impl Ui {
             }
             "resume" => self.launch(true)?,
             "restart" => self.launch(false)?,
+            "install-resume" | "install-restart" => {
+                let id = s.parse()?;
+                self.task(|_| Ok(TaskResult::MpvInstalled(mpv::install())))?;
+                self.note.clear();
+                self.stack.pop();
+                self.menu(
+                    "Installing mpv…",
+                    "Playback will start when mpv is ready.",
+                    vec![row(
+                        "Keep browsing",
+                        "Finish setup without playing",
+                        "back",
+                        "",
+                    )],
+                );
+                // Leaving this menu also drops the request to play the original title.
+                self.stack.last_mut().unwrap().play_after_install =
+                    Some((id, op == "install-resume"));
+            }
             "watched" => {
                 self.api.change(Admin::ToggleWatched { id: s.parse()? })?;
                 self.stack.pop();
                 self.reload()?
             }
             "type" => {
-                let val = if s == "showmatch" {
+                let val = if s == "match" || s == "movie_title" {
                     self.current()
-                        .and_then(|m| m.episode.as_ref())
-                        .and_then(|e| self.shows.get(&e.series))
-                        .map(|s| s.title.clone())
+                        .map(|m| catalog::title(m, catalog::show(m, &self.shows)).to_owned())
                         .unwrap_or_default()
-                } else if s == "match" || s == "movie_title" {
-                    self.current().map(|m| m.title.clone()).unwrap_or_default()
                 } else {
                     String::new()
                 };
@@ -1172,15 +1289,14 @@ impl Ui {
             }
             "test" => self.task(move |api| {
                 api.change(Admin::Verify { provider: s })?;
-                Ok(json!({"message":"Connection successful"}))
+                Ok(TaskResult::Message("Connection successful"))
             })?,
             "apply" => {
-                let (a, b) = s.split_once('/').context("No match")?;
-                let id = a.parse::<i64>()?;
-                let tid = b.parse::<i64>()?;
+                let target = p.match_target.as_ref().context("No match")?;
+                let (command, message) = target.apply(s.parse()?);
                 self.task(move |api| {
-                    api.change(Admin::Apply { id, tmdb: tid })?;
-                    Ok(json!({"message":"Artwork and description updated"}))
+                    api.change(command)?;
+                    Ok(TaskResult::Message(message))
                 })?;
                 self.stack.clear();
             }
@@ -1230,12 +1346,9 @@ impl Ui {
                     row("LB / RB · Page", "D-pad · Navigate", "back", ""),
                 ],
             ),
-            "credits" => self.menu(
-                "Credits",
-                "This product uses the TMDB API but is not endorsed or certified by TMDB.",
-                vec![
-                    row("TMDB", "Movie metadata", "back", ""),
-                    row("TVmaze · CC BY-SA", "www.tvmaze.com", "back", ""),
+            "credits" => {
+                let mut credits = vec![
+                    row("TMDB", "Movie and TV metadata", "back", ""),
                     row("OpenSubtitles", "Subtitle downloads", "back", ""),
                     row("Slint", "User interface", "back", ""),
                     row("mpv", "Video playback", "back", ""),
@@ -1245,8 +1358,20 @@ impl Ui {
                         "back",
                         "",
                     ),
-                ],
-            ),
+                ];
+                if self
+                    .shows
+                    .values()
+                    .any(|s| s.source.starts_with("https://www.tvmaze.com/"))
+                {
+                    credits.push(row("TVmaze · CC BY-SA", "Legacy cached guides", "back", ""));
+                }
+                self.menu(
+                    "Credits",
+                    "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+                    credits,
+                )
+            }
             _ => self.back(),
         }
         Ok(())
@@ -1270,19 +1395,11 @@ impl Ui {
                 self.stack.clear();
                 self.reload()?;
             }
-            "showmatch" => {
-                let key = self
-                    .current()
-                    .and_then(|m| m.episode.as_ref())
-                    .context("No series")?
-                    .series
-                    .clone();
-                self.task(move|api|Ok(json!({"series":key,"matches":api.admin::<Value>(Admin::FindShow{title:input})?})))?;
-            }
             "match" => {
-                let id = self.current().context("Title unavailable")?.id;
+                let target = MatchTarget::for_item(self.current().context("Title unavailable")?);
                 self.task(move |api| {
-                    Ok(json!({"id":id,"matches":api.admin::<Value>(Admin::Search{title:input})?}))
+                    let hits = api.admin(target.search(input))?;
+                    Ok(TaskResult::Matches(target, hits))
                 })?;
             }
             _ => {
@@ -1385,12 +1502,14 @@ impl Ui {
                 }
                 "ok" if self.focus == -2 => return self.options(),
                 "ok" | "play" => return self.launch(true),
-                "left" | "right" => g.change(a == "right"),
-                "up" if pos == 0 => {
+                "left" | "right" if matches!(g.source, GuideSource::Series(_)) => {
+                    g.change(a == "right")
+                }
+                "up" if pos == 0 && matches!(g.source, GuideSource::Series(_)) => {
                     self.focus = -3;
                     return Ok(());
                 }
-                "up" => g.select(pos - 1),
+                "up" => g.select(pos.saturating_sub(1)),
                 "down" if self.focus == -3 => g.select(0),
                 "down" => g.select(pos + 1),
                 "prev" => g.select(pos.saturating_sub(PAGE)),
@@ -1511,6 +1630,18 @@ impl Ui {
         }
         self.render(w)
     }
+    fn home_page(&self) -> Option<usize> {
+        if !self.stack.is_empty()
+            || self.guide.is_some()
+            || self.entry.is_some()
+            || !self.search.is_empty()
+            || self.home.grid_cursor.is_some()
+        {
+            return None;
+        }
+        let shelf = &self.home.shelves[self.home.active];
+        Some(shelf.start(shelf.columns()))
+    }
     fn input(&mut self, w: &Theatre, a: &str, mode: &'static str) {
         self.mode = mode;
         if let Some(pl) = &mut self.player {
@@ -1521,37 +1652,57 @@ impl Ui {
             w.window().set_fullscreen(!w.window().is_fullscreen());
             return;
         }
+        let previous = self.home_page();
         let result = if a == "ok" && mode == "key" && self.entry.is_some() {
             self.act("save")
         } else {
             self.act(a)
         };
+        // Capture the displayed cards before render replaces the rail models.
+        // Only a navigation command should start a slide, never a library refresh.
+        if let (Some(from), Some(to)) = (previous, self.home_page()) {
+            if from != to {
+                match a {
+                    "right" | "next" => w.invoke_slide_page(1),
+                    "left" | "prev" => w.invoke_slide_page(-1),
+                    _ => {}
+                }
+            }
+        }
         self.update(w, result)
     }
-    fn result(&mut self, v: Value) -> Result<()> {
-        if let Some(matches) = v["matches"].as_array() {
-            ensure!(!matches.is_empty(), "No matches. Try a shorter title.");
-            let show = v["series"].as_str();
-            let rows = matches
-                .iter()
-                .map(|item| {
-                    row(
-                        strval(item, "title"),
-                        strval(item, "year"),
-                        if show.is_some() { "applyshow" } else { "apply" },
-                        if let Some(k) = show {
-                            format!("{k}/{}", item["id"])
-                        } else {
-                            format!("{}/{}", v["id"], item["id"])
-                        },
-                    )
-                })
-                .collect();
-            self.menu("Choose a match", "Download artwork and description", rows);
-            self.note.clear()
-        } else {
-            self.info(strval(&v, "message"));
-            self.reload()?
+    fn result(&mut self, result: TaskResult) -> Result<()> {
+        match result {
+            TaskResult::Matches(target, hits) => {
+                ensure!(!hits.is_empty(), "No matches. Try a shorter title.");
+                let rows = hits
+                    .iter()
+                    .map(|hit| {
+                        row(
+                            strval(hit, "title"),
+                            strval(hit, "year"),
+                            "apply",
+                            &hit["id"],
+                        )
+                    })
+                    .collect();
+                self.menu("Choose a match", "Download artwork and description", rows);
+                self.stack.last_mut().unwrap().match_target = Some(target);
+                self.note.clear();
+            }
+            TaskResult::Message(message) => {
+                self.info(message);
+                self.reload()?;
+            }
+            TaskResult::MpvInstalled(installed) => {
+                if let Some((id, resume)) = self.stack.last().and_then(|m| m.play_after_install) {
+                    self.stack.pop();
+                    self.play(id, resume, &installed?)?;
+                } else {
+                    installed?;
+                    self.info("mpv is ready for playback.");
+                }
+            }
         }
         Ok(())
     }
@@ -1660,17 +1811,36 @@ impl Ui {
         }
         if let Some(result) = self.polling.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.polling = None;
-            if let Some(snapshot) = result? {
+            let update = result?;
+            let was_active = self.scan.state.active();
+            let changed = update.scan.as_ref().is_some_and(|s| s != &self.scan.state);
+            if let Some(scan) = update.scan {
+                self.scan.update(scan);
+            }
+            if let Some(snapshot) = update.library {
                 self.apply(snapshot);
                 self.render(w);
+            } else if changed && (was_active != self.scan.state.active() || self.scan_menu()) {
+                self.render(w);
+            } else if changed {
+                self.render_scan(w);
             }
+        }
+        if self.scan.expire() {
+            self.render_scan(w);
         }
         if self.artwork.poll() {
             self.render(w);
         }
-        if self.last_poll.elapsed()
-            > Duration::from_millis(if self.api.remote { 5000 } else { 1400 })
-            && self.stack.is_empty()
+        let interval = if self.api.remote {
+            5000
+        } else if self.scan.state.queued {
+            400
+        } else {
+            1400
+        };
+        if self.last_poll.elapsed() > Duration::from_millis(interval)
+            && (self.stack.is_empty() || self.scan_menu())
             && self.entry.is_none()
             && self.api.auth().is_ok()
         {
@@ -1686,6 +1856,7 @@ pub fn run(api: Api, fullscreen: bool) -> Result<()> {
         api,
         preferences: Value::Null,
         status: String::new(),
+        scan: Scan::default(),
         polling: None,
         all: Vec::new(),
         shows: HashMap::new(),
@@ -1704,6 +1875,7 @@ pub fn run(api: Api, fullscreen: bool) -> Result<()> {
         pending: None,
         pad: gilrs::Gilrs::new().ok(),
         repeat: None,
+        last_wheel: None,
         axis: [0; 3],
     };
     if app.pad.as_ref().is_some_and(|p| p.gamepads().count() > 0) {
@@ -1737,6 +1909,22 @@ pub fn run(api: Api, fullscreen: bool) -> Result<()> {
     });
     let state = shared.clone();
     let weak = w.as_weak();
+    w.on_wheel(move |direction| {
+        if let Some(w) = weak.upgrade() {
+            let mut u = state.borrow_mut();
+            // Coalesce trackpad bursts, but let a reversal interrupt the slide.
+            if u.last_wheel.as_ref().is_some_and(|(previous, when)| {
+                previous == &direction && when.elapsed() < Duration::from_millis(220)
+            }) {
+                return;
+            }
+            u.focus_card();
+            u.input(&w, direction.as_str(), "mouse");
+            u.last_wheel = Some((direction, Instant::now()));
+        }
+    });
+    let state = shared.clone();
+    let weak = w.as_weak();
     w.on_pasted(move |text| {
         if let Some(w) = weak.upgrade() {
             let mut u = state.borrow_mut();
@@ -1757,6 +1945,10 @@ pub fn run(api: Api, fullscreen: bool) -> Result<()> {
                 u.render(&w)
             } else {
                 let a = match s.as_str() {
+                    // Some window managers leave keyboard focus on Slint during playback.
+                    "s" | "S" if u.player.is_some() => "subs",
+                    "a" | "A" if u.player.is_some() => "audio",
+                    " " if u.player.is_some() => "ok",
                     " " => "play",
                     "/" => "search",
                     "i" | "I" => "options",
@@ -1845,6 +2037,35 @@ pub fn run(api: Api, fullscreen: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_matches_use_the_original_movie_or_series() {
+        let mut item = MediaItem {
+            id: 11,
+            ..Default::default()
+        };
+        let movie = MatchTarget::for_item(&item);
+        item.episode = Some(simple_media_shared::Episode {
+            series: "orbit-2002".into(),
+            season: 1,
+            number: 3,
+            through: 0,
+            verified: false,
+        });
+        let series = MatchTarget::for_item(&item);
+        assert!(matches!(movie.search("Orbit".into()), Admin::Search {title} if title == "Orbit"));
+        assert!(
+            matches!(series.search("Orbit".into()), Admin::FindShow {title} if title == "Orbit")
+        );
+        assert!(matches!(
+            movie.apply(52).0,
+            Admin::Apply { id: 11, tmdb: 52 }
+        ));
+        assert!(
+            matches!(series.apply(63).0, Admin::MatchShow {series, provider_id: 63} if series == "orbit-2002")
+        );
+    }
+
     #[test]
     fn gamepad_keyboard() {
         let mut e = Entry {

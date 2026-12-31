@@ -1,15 +1,26 @@
 //! Headless library, storage, metadata and streaming service.
 mod commands;
 mod db;
+mod filename;
 mod http;
+mod movie_extras;
 mod online;
 mod scan;
+mod sidecars;
 mod storage;
+mod title_match;
 mod tv;
 
 use anyhow::{ensure, Result};
 use simple_media_shared::{data, local_token, port};
 use std::{fs, thread};
+
+fn normalized(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
 
 /// Keep this lease alive for the lifetime of the hosting process. A second
 /// local launcher reuses the running service instead of starting more workers.
@@ -37,7 +48,9 @@ pub fn start() -> Result<Option<fs::File>> {
         admin.len() == 64 && admin.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid local credential"
     );
+    movie_extras::index(&db)?;
     tv::index(&db)?;
+    online::retry_unmatched(&db)?;
     http::run(port()?, db::api_key(&db)?, admin)?;
     thread::spawn(|| {
         if let Err(e) = online::worker() {

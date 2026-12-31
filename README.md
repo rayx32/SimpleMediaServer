@@ -27,7 +27,28 @@ For separate processes, start `target/debug/simple-media-server` in one terminal
 
 The client uses the authenticated loopback API in both setups. The server owns all library reads and writes. For a local movie it validates the path and gives it to the client for direct mpv playback. A paired client receives a stream and can save progress and load subtitles. Only the local client can administer the server. Keep the local administrator file `local.token` private and use the server's `token` command for remote pairing.
 
-The server needs FFprobe for media inspection and UDisks2 for Linux USB management. The client needs mpv for playback. The server runs without Slint, a window system or a controller.
+The server needs FFprobe for media inspection and UDisks2 for Linux USB management. It runs without mpv, Slint, a window system or a controller. The client uses mpv for playback.
+
+## Desktop playback
+
+On **Linux x86-64**, download `simple-media-linux-x64.AppImage` from [GitHub Releases](https://github.com/rayx32/SimpleMediaServer/releases). It contains the combined launcher, mpv and FFprobe. Run it as your regular desktop user.
+
+```sh
+chmod +x simple-media-linux-x64.AppImage
+./simple-media-linux-x64.AppImage
+```
+
+If FUSE is unavailable, run `./simple-media-linux-x64.AppImage --appimage-extract-and-run`. Add `--windowed` for a window or `remote PORT` to use a paired library. Replacing the AppImage keeps your settings and library.
+
+For the **separate executables**, extract any tar.gz archive and start the combined launcher or the standalone client. Install FFmpeg with `ffprobe` on the server's PATH. If the client cannot find mpv when you play a title, select **Install and play**. Setup needs internet access. Wait to start that title automatically, or select **Keep browsing** to finish setup in the background.
+
+| Desktop | How playback setup works |
+| --- | --- |
+| Linux tarball | Requests administrator approval through `pkexec` to install the distribution's mpv with APT, DNF, pacman or Zypper. |
+| Windows x64 with `tar.exe` | Downloads the full x64 build from [mpv releases](https://github.com/mpv-player/mpv/releases) for this user. |
+| Apple Silicon with macOS 15 or newer | Downloads the Apple Silicon app bundle from the same release for this user. |
+
+Windows and macOS verify the archive's SHA-256 before extraction and test the player before saving it under `tools/mpv` in the Simple Media data folder. No PATH change is needed. The client reuses an available player, including `~/.local/bin/mpv` on Linux and Homebrew or `/Applications/mpv.app` on macOS. To use a specific player, set `SIMPLE_MEDIA_MPV` to its full path. This takes precedence even in the AppImage. A broken override must be fixed or unset before automatic setup can run.
 
 ## SteamOS on an x86-64 handheld
 
@@ -70,23 +91,46 @@ Use unencrypted USB volumes with distinct filesystem UUIDs. Simple Media request
 
 ## Browse shows and movies
 
-Home shows the selected title’s backdrop, synopsis and metadata above the shelf. Press Up and Down or click the tabs to switch between **Recently Played**, **Movies** and **TV**. Empty sections are skipped. Press Left and Right to browse titles. Each section remembers its selection.
+After you add a folder or choose **Scan for changes**, Home and **Settings → Libraries** show scan progress. The local client shows the folder and current file. The counts include unchanged videos checked, new files added and the shows and movies available to browse. Shows appear in batches while the scan runs. Online TV guides and artwork can take longer.
+
+Open **Settings → Libraries** to see the last scan result and any folder warnings. Select a TV folder to see the series found and how many have guides. Scans check all registered folders. If you removed a library, choose **Add folder → Use this folder → TV shows** to register it again.
+
+Home stacks **Recently Played**, **Movies** and **TV** below the selected title’s backdrop, synopsis and metadata. The next row peeks out below the current one. Press Up or Down, scroll the mouse wheel or click a partially visible row to bring it into view. Press Left or Right to browse titles. Empty rows are skipped and each row remembers your selection.
 
 Recently Played shows the last episode you played for each series alongside your movies, newest first. A library scan does not count as playback.
 
-Each section previews up to 20 titles. For a larger collection, select **Browse all** beside the tabs, press **X** on the Xbox controller or press **G** on the keyboard. The full grid shows 12 titles per page. Use **LB / RB**, **Page Up / Page Down** or the arrow buttons to change pages. Search always includes the full library.
+Each section previews up to 20 titles. For a larger collection, select **Browse all** beside the row heading, press **X** on the Xbox controller or press **G** on the keyboard. The full grid shows 12 titles per page. Use **LB / RB**, **Page Up / Page Down** or the arrow buttons to change pages. Search always includes the full library.
 
 Select a movie to play or resume it. A show opens directly to the most recently played season and episode, even after a completed episode. With no history it opens on Season 1, or the first available season. Use Left and Right to change seasons. Select the season name to choose from a list. On a controller, move up from the first episode to reach the selector. **B**, **Escape** or the Back button returns to your previous selection.
 
 Open title options with the Xbox **View** button, the **I** key, a right-click on a card or the **•••** button. Options include the synopsis and actions for the selected movie, show or episode.
 
+For movies with bonus videos, Home shows the extra count. Choose **Options → Extras** to browse them. Each clip has its own resume point and watched status. Playing a clip leaves the main movie’s progress and Recently Played entry alone.
+
+Keep the movie and its bonus folders together, for example `Orbit (2025)/Orbit.mkv` and `Orbit (2025)/Featurettes/Building the ship.mkv`. The scanner also recognises folders such as `Extras`, `Bonus Features`, `Deleted Scenes`, `Behind the Scenes`, `Interviews` and `Trailers`, and filename tags such as `Orbit-trailer.mp4`. If several films share a folder, use the main filename with a tag or give each film its own folder. Files without a clear owner remain available individually. Samples with no detected video stream are omitted.
+
+With TMDB enabled, extras use the movie’s artwork. The server checks [TMDB’s video list](https://developer.themoviedb.org/reference/movie-videos) for the matched movie and uses the video type when a local title matches uniquely. Only local clips appear in Extras. Folder and filename labels work offline too.
+
 Choose **TV shows** when adding a TV folder. For example, a path like `Orbit (2025)/Season 1/Orbit.S01E03.mkv` identifies the series, season and episode. Numbered videos with title hints can also match a guide entry. A pilot numbered 00 triggers a DVD-order lookup when available. Featurettes and deleted scenes appear under **Extras**. A double episode in a single video has one play target.
 
-The server gets series information, episode names, synopses and artwork from [TVmaze](https://www.tvmaze.com/api) under [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/). It sends show titles to TVmaze, caches guides and artwork locally, and shows the series source in the title options. No API key is required for TV. Automatic updates can be switched off in **Settings → Online services → TV guides and artwork**. TMDB supplies movie metadata separately.
+In a TV box set, videos in nested **Crossovers**, **Movies** and **Shorts** folders appear in **Extras**. Some sets bundle a separate series in later season folders, with episode numbers starting over. The scanner checks the series name, folder season and episode title against the cached guide before placing those copies in **Extras**. Each file keeps its own playback history.
+
+Movies and TV shows share the same title matching rules. Simple Media tolerates small spelling errors and can retry a shorter search, then checks the results against the full title. It checks release or premiere years when known and keeps numbered sequels separate. A movie folder can fill in words missing from the filename. For TV, a matching series name before an episode tag such as `S01E03` can help identify an abbreviated show folder. If the results are too close to call, use **Options → Identify series** or **Options → Find artwork and synopsis**.
+
+One TMDB key supplies movie and TV metadata, including [series](https://developer.themoviedb.org/reference/tv-series-details), [episode guides](https://developer.themoviedb.org/reference/tv-season-details) and artwork. The server can verify alternative titles, ignore DVD box set labels and recognise filenames such as `Orbit Season 01 Episode 01 & 02 - First Light.mkv`. When TMDB already lists a double-length video as one episode, the next episode stays separate.
+
+Guides and artwork are cached locally. Without a key, you can still browse local files and previously cached guides. The server keeps older [TVmaze](https://www.tvmaze.com/api) guides ([CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/)) until it finds a confident TMDB match and downloads a complete guide. It uses the previous title and premiere year for the lookup. Automatic updates preserve manual episode corrections. To disable automatic TV lookups, turn off **Settings → Online services → TV guides and artwork from TMDB**.
 
 If a series is misidentified, select **Options → Identify series**. For an unmatched or incorrectly numbered episode, select **Options → Choose correct episode** in the episode list. Movie titles can also be edited in the title options. These changes affect the library only. The server never renames the original videos.
 
 ## Art, descriptions and subtitles
+
+During playback, press **X** on the controller, press **S** on the keyboard or click **Subtitles**. Select an **Embedded** track from the video, a **File** track from the library or **Subtitles off**. A check mark shows the active choice. You can adjust timing in the same menu.
+
+- For `Orbit.S01E03.mkv`, try `Orbit.S01E03.srt` or `Orbit.S01E03.en.forced.ass`. The server looks beside the video and in `Subs` or `Subtitles` folders inside or alongside the video folder, within the library. It checks for SRT, ASS, SSA, WebVTT and MicroDVD SUB files up to 8 MiB when playback starts. Paired clients can select these files too.
+- For a different filename or location, choose **Browse subtitle files…**. This opens the video folder for local playback or your home folder on a paired client. Use **Parent folder** to move up and **LB / RB**, **Page Up / Page Down** or the mouse wheel to browse long lists.
+
+### Optional online services
 
 Go to **Settings → Online services** and open a credential field. Press **Ctrl+V** (**Command+V** on macOS) to paste from the client device's clipboard. The field stays masked by default. Press **Enter** or select **Done** to save. Select **Cancel** to discard. Saving an empty field clears that value.
 
@@ -95,8 +139,9 @@ On the controller, press **A** to type, **Y** for Shift, **X** to delete and **M
 ![Controller keyboard for the TMDB credential](docs/keyboard.png)
 
 - Enter your [TMDB API key or read token](https://www.themoviedb.org/settings/api) and select **Test TMDB connection**. Movie filenames such as `Signal Ridge (2025).mkv` help matching. To correct a result, use **Options → Find artwork and synopsis**. Local artwork can also come from a matching JPG, `poster.jpg` or `folder.jpg`.
+- Simple Media removes release tags and checks both the display and original titles from TMDB.
 - Enter an [OpenSubtitles API key](https://www.opensubtitles.com/en/consumers) and optionally your username and password. Set **Subtitle language** and select **Test OpenSubtitles**.
-- During playback press **X** or **S**, select **Find online**, then choose a release. The player loads the downloaded subtitle immediately. The same menu adjusts timing and selects embedded tracks. **Auto-download a single match** is optional.
+- In the subtitle menu, select **Find online** and choose a release. The player loads the downloaded subtitle immediately. **Auto-download a single match** runs only when there are no embedded tracks, matching files or cached downloads.
 
 Provider searches send title information to the selected service. The app caches artwork and downloaded subtitles locally. Credentials are masked on screen and stored **unencrypted** in the user's private SQLite database. Protect the account and its backups. This product uses the TMDB API but is not endorsed or certified by TMDB.
 
@@ -119,7 +164,7 @@ Keyboard shortcuts include arrows, Enter, Escape, Space to select, **G** to brow
 
 The Pi reads USB files directly. A second computer can stream the original files and sync watch progress through an SSH tunnel. The library API listens on loopback with a bearer token. There is no need to expose port 8787 on your LAN or router.
 
-Install the client and mpv on the second machine and arrange SSH access to the Pi. Replace `pi-user@pi-host` with your account and hostname. Keep this command running on the second machine.
+Install the client on the second machine using the [desktop playback instructions](#desktop-playback) and arrange SSH access to the Pi. Replace `pi-user@pi-host` with your account and hostname. Keep this command running on the second machine.
 
 ```sh
 ssh -N -L 127.0.0.1:18787:127.0.0.1:8787 pi-user@pi-host
@@ -145,7 +190,7 @@ When upgrading from the original single-package build, update both ends. The ser
 
 The client bundles [Inter 4.1](https://github.com/rsms/inter/releases/tag/v4.1) by The Inter Project Authors. The [SIL Open Font License](crates/client/ui/fonts/LICENSE.txt) is also available offline with `simple-media-client --font-license`.
 
-The Rust app uses Slint with winit and FemtoVG or software rendering, gilrs for controllers, FFprobe for inspection and mpv with native playback controls. USB management and the automatic installer target Linux. Windows and macOS builds are unverified. Playback speed depends on mpv, the installed drivers and each file's codec and bitrate.
+The Rust app uses Slint with winit and FemtoVG or software rendering, gilrs for controllers, FFprobe for inspection and mpv with native playback controls. USB management and session setup target Linux. Windows and macOS playback still needs native device testing. Playback speed depends on mpv, the installed drivers and each file's codec and bitrate.
 
 The ARM64 package was exercised under emulation. Native Linux playback, seeking and resume were tested with generated video. Physical Pi hardware decoding, Xbox input, USB mounts across an actual reboot and live provider credentials still need a device test.
 
@@ -158,10 +203,14 @@ The [independent update design and interactive Slint preview](docs/updates.md) s
 | Artifact | Contents |
 | --- | --- |
 | `simple-media-raspberry-pi-arm64` | Single-file installer with all three ARM64 programs |
-| `simple-media-linux-x64` | Linux executables in a tar.gz archive and a separate SteamOS installer |
+| `simple-media-linux-x64` | AppImage with mpv and FFprobe, Linux executables in a tar.gz archive and a separate SteamOS installer |
 | `simple-media-macos-arm64` | Apple Silicon executables in a tar.gz archive |
 | `simple-media-windows-x64` | Windows executables |
 
-For a desktop setup, put mpv and FFmpeg (including ffprobe) on your PATH. Extract any tar.gz archive and choose the combined launcher or the separate programs. Desktop binaries are unsigned. USB management and session setup require Linux.
+Desktop binaries are unsigned. To build the AppImage on Ubuntu 22.04 x86-64, install `mpv`, `ffmpeg`, `curl` and `desktop-file-utils` alongside the native build dependencies. Run `cargo build --locked --release -p simple-media`, `bash packaging/bundle-appimage.sh` and `bash tests/appimage.sh dist/simple-media-linux-x64.AppImage`. The packaging script downloads checksum-pinned linuxdeploy and AppImage runtime builds.
 
-Pushing a version tag such as `v0.1.0` publishes both installers, archives, Windows executables and `SHA256SUMS` to [GitHub Releases](https://github.com/rayx32/SimpleMediaServer/releases) after all builds pass.
+Version tags and manual workflow runs check [the latest stable mpv release](https://github.com/mpv-player/mpv/releases/latest) once. Windows and macOS embed the selected download URLs and checksums. Both runners test installation in temporary directories. Missing builds, bad checksums or a failed launch stop publication. Local and ordinary branch builds use [the checked-in versions and checksums](crates/client/mpv.json). Existing players stay in place. Linux uses distribution packages, including the build runner's mpv and FFprobe in the AppImage.
+
+Pushing a version tag such as `v0.2.0` publishes both installers, the AppImage, archives, Windows executables and `SHA256SUMS` to [GitHub Releases](https://github.com/rayx32/SimpleMediaServer/releases) after all builds pass.
+
+Keep [release notes](docs/releases) in a Markdown file named after each tag, such as [v0.2.0.md](docs/releases/v0.2.0.md). Include highlights, download guidance and upgrade instructions. The workflow adds the actual mpv versions and a comparison with the previous release. If the file is missing, it uses the annotated tag message or lists commits since the previous tag.

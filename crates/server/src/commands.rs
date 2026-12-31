@@ -1,5 +1,6 @@
 //! Application operations for both the standalone and embedded server.
-use crate::{db::*, online, scan, storage, tv};
+use crate::online::tmdb::Kind;
+use crate::{db::*, online, scan, sidecars, storage, tv};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use simple_media_shared::{Admin, Command, Drive, Library, Playback, Session};
@@ -100,7 +101,7 @@ fn admin(db: &Db, op: Admin) -> Result<Value> {
                 !title.trim().is_empty() && title.len() <= 512,
                 "Enter a movie title"
             );
-            db.execute("UPDATE media SET title=?,next_lookup=0 WHERE id=? AND root IN (SELECT id FROM roots WHERE kind='Movies')",rusqlite::params![title.trim(),id])?;
+            db.execute("UPDATE media SET title=?,next_lookup=0 WHERE id=? AND root IN (SELECT id FROM roots WHERE kind='Movies') AND id NOT IN (SELECT media FROM movie_extras)",rusqlite::params![title.trim(),id])?;
         }
         Admin::ToggleWatched { id } => {
             db.execute("UPDATE media SET watched=1-watched,pos=0 WHERE id=?", [id])?;
@@ -110,17 +111,20 @@ fn admin(db: &Db, op: Admin) -> Result<Value> {
             if values.get("tmdb").is_some() {
                 db.execute("UPDATE media SET next_lookup=0 WHERE tmdb=0", [])?;
             }
+            if values.get("tmdb").is_some() || values["tvLookup"] == true {
+                online::queue_tv_matches(db)?;
+            }
             return Ok(preferences(db));
         }
         Admin::Verify { provider } => online::verify(db, &provider)?,
-        Admin::FindShow { title } => return tv::provider::search(&title),
+        Admin::FindShow { title } => return Kind::Series.search(db, &title),
         Admin::MatchShow {
             series,
             provider_id,
-        } => tv::apply(db, &series, provider_id, true)?,
+        } => tv::apply(db, &series, provider_id, None)?,
         Admin::Guide { series } => return tv::choices(db, &series),
         Admin::IdentifyEpisode { id, season, number } => tv::correct(db, id, season, number)?,
-        Admin::Search { title } => return online::search(db, &title, ""),
+        Admin::Search { title } => return Kind::Movie.search(db, &title),
         Admin::Apply { id, tmdb } => online::apply(db, id, tmdb, true)?,
         Admin::Artwork { id, kind } => return Ok(json!(artwork(db, id, &kind)?)),
     }
@@ -164,15 +168,17 @@ pub fn handle(db: &Db, observer: &Observer, local: bool, cmd: Command) -> Result
             return Ok(serde_json::to_string(&snapshot)?);
         }
         Command::Play { id } => {
-            let file = storage::file(db, id)?;
+            let (file, root) = storage::file_with_root(db, id)?;
             let (title,position) = db.query_row(
-                "SELECT coalesce(s.title || ' · ' || e.title,m.title),CASE WHEN watched THEN 0.0 ELSE pos END
-                FROM media m LEFT JOIN tv_episodes e ON e.media=m.id LEFT JOIN tv_shows s ON s.key=e.series WHERE m.id=? AND online=1",
+                "SELECT coalesce(s.title || ' · ' || e.title,parent.title || ' · ' || x.title,m.title),CASE WHEN m.watched THEN 0.0 ELSE m.pos END
+                FROM media m LEFT JOIN tv_episodes e ON e.media=m.id LEFT JOIN tv_shows s ON s.key=e.series
+                LEFT JOIN movie_extras x ON x.media=m.id LEFT JOIN media parent ON parent.id=x.movie WHERE m.id=? AND m.online=1",
                 [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let session = token();
             let play = Playback {
                 title,
                 position,
+                sidecars: sidecars::list(&file, &root, &session, local),
                 session,
                 local_file: if local {
                     Some(path(&file)?.into())

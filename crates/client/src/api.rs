@@ -4,13 +4,18 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use simple_media_shared::{
-    data, local_token, port, private_dir, Admin, Command, Drive, Library, Root,
+    data, local_token, port, private_dir, Admin, Command, Drive, Library, Root, ScanStatus,
 };
 use std::{
     fs,
     path::{Path, PathBuf},
     time::Duration,
 };
+
+pub struct Update {
+    pub library: Option<Library>,
+    pub scan: Option<ScanStatus>,
+}
 
 #[derive(Clone)]
 pub struct Api {
@@ -118,6 +123,22 @@ impl Api {
     }
     pub fn library(&self, since: Option<u64>) -> Result<Option<Library>> {
         self.send(Command::Library { since })
+    }
+    pub fn poll(&self, since: Option<u64>, watch_scan: bool) -> Result<Update> {
+        // Progress can change while all the files checked so far are unchanged.
+        // Read it first so a completed scan always has a fresh library snapshot.
+        let status = || -> Result<ScanStatus> {
+            Ok(serde_json::from_slice(
+                &self.download("status", 64 * 1024)?,
+            )?)
+        };
+        let mut scan = if watch_scan { Some(status()?) } else { None };
+        let library = self.library(since)?;
+        if !watch_scan && library.is_some() {
+            // A scan may have started on the server without a client request.
+            scan = status().ok();
+        }
+        Ok(Update { library, scan })
     }
     pub fn admin<T: DeserializeOwned>(&self, op: Admin) -> Result<T> {
         self.send(Command::Admin(op))
