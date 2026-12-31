@@ -1,7 +1,7 @@
-use crate::api::Api;
+use crate::{api::Api, pi::PI4};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
-use simple_media_shared::{path, Command as Op, Playback, Session};
+use simple_media_shared::{path, Command as Op, MediaItem, Playback, Session};
 use std::{
     env, fs,
     io::Write,
@@ -27,8 +27,39 @@ impl Drop for ActiveSession {
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
+fn video_output(cmd: &mut Command, pi4: bool, wayland: bool, codec: &str) {
+    if !pi4 {
+        cmd.arg("--hwdec=auto");
+        return;
+    }
+    // Keep the desktop compositor and mpv's subtitle/OSD path. Copy decoded
+    // frames out of the Pi's tiled buffers before uploading them to OpenGL.
+    // Direct DRM PRIME import can give a blue picture even with hwdec active.
+    cmd.env("SM_PI4", "1")
+        // Try other outputs if GL initialization fails. If none work, return
+        // to the library instead of saving progress on audio-only playback.
+        .args([
+            "--vo=gpu,",
+            "--gpu-api=opengl",
+            "--gpu-dumb-mode=yes",
+            "--stop-playback-on-init-failure=yes",
+        ])
+        // Use EGL in the current desktop session, never take over DRM/KMS.
+        .arg(if wayland {
+            "--gpu-context=wayland"
+        } else {
+            "--gpu-context=x11egl"
+        })
+        .arg(match codec {
+            "h264" => "--hwdec=v4l2m2m-copy",
+            "hevc" => "--hwdec=drm-copy",
+            _ => "--hwdec=auto-copy",
+        });
+}
+
 impl Player {
-    pub fn start(api: &Api, id: i64, resume: bool, executable: &Path) -> Result<Self> {
+    pub fn start(api: &Api, item: &MediaItem, resume: bool, executable: &Path) -> Result<Self> {
+        let id = item.id;
         let play: Playback = api.send(Op::Play { id })?;
         let sid = play.session;
         ensure!(
@@ -79,11 +110,16 @@ impl Player {
             })
             .collect();
         fs::write(dir.join("sidecars.json"), serde_json::to_vec(&sidecars)?)?;
+        // An in-place update can unlink our executable. Keep mpv controls
+        // talking to the same version until the viewer closes the client.
+        let mut bridge = env::current_exe()?;
+        if cfg!(target_os = "linux") && !bridge.is_file() {
+            bridge = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+        }
         let mut cmd = Command::new(executable);
         cmd.args([
             "--no-config",
             "--fullscreen",
-            "--hwdec=auto",
             "--no-terminal",
             "--no-osc",
             "--no-ytdl",
@@ -97,12 +133,14 @@ impl Player {
         .arg(format!("--script={}", path(&script)?))
         .arg(format!("--force-media-title={title}"))
         .arg(format!("--start={}", if resume { pos } else { 0. }))
-        .env("SM_EXEC", env::current_exe()?)
+        .env("SM_EXEC", bridge)
         .env("SM_MEDIA", id.to_string())
         .env("SM_SESSION", &sid)
         .env("SM_AUTOSUB", if play.auto_subs { "yes" } else { "no" })
         .env("SM_TRACK_DIR", &dir)
         .env_remove("SM_TUNNEL_PORT");
+        let wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty());
+        video_output(&mut cmd, *PI4, wayland, &item.codec);
         for file in play.subtitles {
             if let Ok(p) = api.subtitle(id, file, &dir) {
                 cmd.arg(format!("--sub-file={}", path(&p)?));
@@ -144,6 +182,7 @@ impl Player {
         Ok(self.child.try_wait()?.map(|s| s.success()))
     }
 }
+
 impl Drop for Player {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -191,4 +230,41 @@ pub fn bridge(api: &Api, argv: &[String]) -> Result<()> {
         _ => anyhow::bail!("Unknown player operation"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_uses_one_decoder_per_codec_with_desktop_gl_output() {
+        for (codec, hwdec) in [
+            ("h264", "--hwdec=v4l2m2m-copy"),
+            ("hevc", "--hwdec=drm-copy"),
+            ("av1", "--hwdec=auto-copy"),
+            ("", "--hwdec=auto-copy"),
+        ] {
+            for (wayland, context) in [
+                (true, "--gpu-context=wayland"),
+                (false, "--gpu-context=x11egl"),
+            ] {
+                let mut cmd = Command::new("mpv");
+                video_output(&mut cmd, true, wayland, codec);
+                assert_eq!(
+                    cmd.get_args().collect::<Vec<_>>(),
+                    [
+                        "--vo=gpu,",
+                        "--gpu-api=opengl",
+                        "--gpu-dumb-mode=yes",
+                        "--stop-playback-on-init-failure=yes",
+                        context,
+                        hwdec
+                    ]
+                );
+            }
+            let mut desktop = Command::new("mpv");
+            video_output(&mut desktop, false, true, codec);
+            assert_eq!(desktop.get_args().collect::<Vec<_>>(), ["--hwdec=auto"]);
+        }
+    }
 }

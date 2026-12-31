@@ -201,15 +201,25 @@ export component Theatre inherits Window {
         height: root.u*720;
         clip:true;
         background:#0b131f;
-        FadingArtwork {
-            x:294*root.u; y:-7*root.row-position*root.u;
-            width:986*root.u; height:570*root.u;
-            source:root.background-art;
+        // The lower 42% of Home is opaque. Clip both artwork layers and
+        // gradients to the visible area without changing the image crop.
+        Rectangle {
+            x:294*root.u; y:0px; width:986*root.u;
+            height:root.featured ? 0.58 * frame.height : 570*root.u;
+            clip:true;
             visible:root.featured || !root.home;
+            FadingArtwork {
+                y:-7*root.row-position*root.u;
+                width:parent.width; height:570*root.u;
+                source:root.background-art;
+            }
+            if root.featured : Rectangle {
+                x:-294*root.u; y:0px; width:frame.width; height:frame.height;
+                Rectangle { background: @linear-gradient(90deg, #0b131f 23%, #0b131ff0 32%, #0b131fb3 49%, #0b131f7d 57%, #0b131f12 72%, #0b131f08 100%); }
+                Rectangle { background: @linear-gradient(0deg, #0b131f 42%, #0b131fca 52%, #0b131f08 75%, #0b131f08 88%, #0b131f93 100%); }
+            }
         }
         if root.featured : Rectangle {
-            Rectangle { background: @linear-gradient(90deg, #0b131f 23%, #0b131ff0 32%, #0b131fb3 49%, #0b131f7d 57%, #0b131f12 72%, #0b131f08 100%); }
-            Rectangle { background: @linear-gradient(0deg, #0b131f 42%, #0b131fca 52%, #0b131f08 75%, #0b131f08 88%, #0b131f93 100%); }
             if root.end-reveal > 0 : Rectangle {
                 y:136*root.u; height:300*root.u;
                 background:@linear-gradient(0deg, #0b131f.with-alpha(root.end-reveal) 54%, #0b131f00 100%);
@@ -487,9 +497,9 @@ export component Theatre inherits Window {
             }
             for tile[i] in root.tiles : Rectangle {
                 x:root.typing ? (60+mod(i,10)*116)*root.u : 60*root.u;
-                y:root.typing ? (292+floor(i/10)*59)*root.u : ((root.summary=="" ? 211 : 290)+i*70)*root.u;
+                y:root.typing ? (292+floor(i/10)*59)*root.u : ((root.summary=="" ? 211 : 290)+i*(root.tiles.length==7 ? 61 : 70))*root.u;
                 width:(root.typing ? 106 : 1160)*root.u;
-                height:(root.typing ? 51 : 60)*root.u;
+                height:(root.typing ? 51 : root.tiles.length==7 ? 54 : 60)*root.u;
                 property <bool> on:root.focus-index==i;
                 border-radius:11*root.u; background:on ? root.mint : #223143;
                 Caption { x:root.typing ? 0px : 20*root.u; width:root.typing ? parent.width : 790*root.u;height:parent.height; horizontal-alignment:root.typing ? center : left; text:tile.label; color:parent.on ? #08281f : #f3f6fc; font-weight:600;font-size:root.typing ? 20*root.u : 23*root.u; }

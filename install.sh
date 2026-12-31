@@ -29,7 +29,8 @@ fi
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends mpv ffmpeg udisks2 util-linux fonts-dejavu-core \
     libxkbcommon-x11-0 libxkbcommon0 libwayland-client0 libfontconfig1 libudev1 \
-    libegl1 libgles2 libgl1 libxcursor1 libxi6 libx11-xcb1 libxrandr2 ca-certificates
+    libegl1 libegl-mesa0 libgles2 libgl1 libgl1-mesa-dri libwayland-egl1 \
+    libxcursor1 libxi6 libx11-xcb1 libxrandr2 ca-certificates
 if [[ "$build" == target/* ]]; then
     sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev libfontconfig1-dev libxkbcommon-dev curl
     export PATH="$HOME/.cargo/bin:$PATH"

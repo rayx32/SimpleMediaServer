@@ -1,0 +1,76 @@
+//! The client device determines rendering and decoding, even for a paired library.
+use slint::{GraphicsAPI, RenderingState};
+use std::{env, ffi::CStr, fs, sync::LazyLock};
+
+fn is_pi4(compatible: &str) -> bool {
+    // The device tree contains a NUL-separated list of board and SoC IDs.
+    compatible
+        .split('\0')
+        .any(|id| id == "raspberrypi,4-model-b")
+}
+
+pub static PI4: LazyLock<bool> = LazyLock::new(|| {
+    cfg!(target_os = "linux")
+        && fs::read_to_string("/proc/device-tree/compatible")
+            .or_else(|_| fs::read_to_string("/sys/firmware/devicetree/base/compatible"))
+            .is_ok_and(|ids| is_pi4(&ids))
+});
+
+pub fn select_renderer() -> anyhow::Result<()> {
+    if *PI4 && env::var_os("SLINT_BACKEND").is_none() {
+        slint::BackendSelector::new()
+            .backend_name("winit-femtovg".into())
+            .require_opengl_es_with_version(3, 0)
+            .select()
+            .map_err(|e| anyhow::anyhow!("Could not select OpenGL ES for the Pi interface: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn report_renderer(window: &slint::Window) {
+    if !*PI4 {
+        return;
+    }
+    // A GL context alone doesn't distinguish V3D from Mesa software rendering.
+    let result = window.set_rendering_notifier(|state, api| {
+        let (RenderingState::RenderingSetup, GraphicsAPI::NativeOpenGL { get_proc_address }) =
+            (state, api)
+        else {
+            return;
+        };
+        const GL_RENDERER: u32 = 0x1F01;
+        let address = get_proc_address(c"glGetString");
+        if address.is_null() {
+            return;
+        }
+        // SAFETY: Slint makes the context current during RenderingSetup.
+        // glGetString(GL_RENDERER) returns a driver-owned C string or null.
+        unsafe {
+            let get_string: unsafe extern "system" fn(u32) -> *const std::ffi::c_char =
+                std::mem::transmute(address);
+            let renderer = get_string(GL_RENDERER);
+            if !renderer.is_null() {
+                eprintln!(
+                    "Slint OpenGL renderer: {}",
+                    CStr::from_ptr(renderer).to_string_lossy()
+                );
+            }
+        }
+    });
+    if result.is_err() {
+        eprintln!("Slint OpenGL renderer unavailable. Check SLINT_BACKEND and Mesa.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_the_board_not_the_architecture() {
+        assert!(is_pi4("raspberrypi,4-model-b\0brcm,bcm2711\0"));
+        assert!(!is_pi4("raspberrypi,5-model-b\0brcm,bcm2712\0"));
+        assert!(!is_pi4("brcm,bcm2711\0"));
+        assert!(!is_pi4(""));
+    }
+}

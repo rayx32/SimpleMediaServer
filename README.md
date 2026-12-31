@@ -73,11 +73,33 @@ Download [install-simple-media-pi.sh](https://github.com/rayx32/SimpleMediaServe
 bash install-simple-media-pi.sh --autologin
 ```
 
-**Automatic desktop login gives anyone with physical access to the Pi access to this account.** Consider a dedicated media account. Omit `--autologin` to leave the current login policy unchanged. The script requests sudo for packages and the optional Raspberry Pi login change. Run it again to upgrade.
+**Automatic desktop login gives anyone with physical access to the Pi access to this account.** Consider a dedicated media account. Omit `--autologin` to leave the current login policy unchanged. The script requests sudo for packages and the optional Raspberry Pi login change. Run it again to refresh system dependencies and desktop integration.
 
 The app opens full screen. At each desktop sign-in the session helper starts the library service, tries the drives you selected and checks **Settings → Start client on boot**. This defaults to **On**. Turn it off to leave the desktop visible while the library keeps running. Open **Simple Media** from the applications menu to turn it back on. This switch leaves the OS login policy unchanged. To disable automatic login, use the [Raspberry Pi OS configuration tool](https://www.raspberrypi.com/documentation/computers/configuration.html).
 
-![Startup preference in Settings](docs/settings.png)
+![Settings showing Start client on boot and Check for updates](docs/settings.png)
+
+### Check acceleration on a Pi 4B
+
+The client detects the board automatically. Slint requests FemtoVG with OpenGL ES. For local and paired playback, mpv uses OpenGL on the desktop and requests a hardware decoder based on the scanned video codec. The `-copy` modes copy decoded frames into memory before uploading them to OpenGL, avoiding direct import of the Pi's video buffers.
+
+During playback, press **Menu** on the controller or **F1** on the keyboard. Check **Hardware decoding** and the dropped-frame counts while the video plays.
+
+| Video | Expected decoder |
+| --- | --- |
+| H.264 | `v4l2m2m-copy` |
+| HEVC / H.265 | `drm-copy` |
+
+If the menu shows **Software decoding**, check the installed mpv and FFmpeg packages on the client. Use Raspberry Pi OS packages with Pi video support. The available decoders also depend on the file's resolution and profile. The [mpv manual](https://mpv.io/manual/stable/#options-hwdec) describes these modes and fallback behavior.
+
+For a client launched at sign-in, run these commands on the Pi after testing a video.
+
+```sh
+journalctl --user -b -u simple-media-client.service | grep -E 'Slint OpenGL|mpv requested'
+mpv --no-config --hwdec=help | grep -E 'v4l2m2m-copy|drm-copy'
+```
+
+Look for **V3D** in the Slint renderer line. **llvmpipe** and **softpipe** indicate CPU rendering. Check for a `SLINT_BACKEND=winit-software` override if the interface is slow. The mpv journal entry records the requested and active decoders. The second command lists what the player build supports.
 
 ## Play a movie
 
@@ -196,7 +218,13 @@ The ARM64 package was exercised under emulation. Native Linux playback, seeking 
 
 ## GitHub builds
 
-The [independent update design and interactive Slint preview](docs/updates.md) show the proposed client and server controls. Current installations still require manual upgrades.
+Open **Settings → Check for updates** to compare the running version with the [latest stable GitHub release](https://github.com/rayx32/SimpleMediaServer/releases/latest). This is a manual check. When an update is available, review the version, size and affected programs. **Not now** or Back leaves everything as it is. **Download and install** starts a background download for that release.
+
+Keep Simple Media open. You can return to your library, play a video and revisit the same Settings row for progress. Installation waits for playback on this device to finish. A local installation updates the Simple Media programs in the same folder. A paired player updates only its own executable. The remote server is never changed. Each program picks up its update on the next launch. On a Pi, the running server keeps serving other viewers until its next restart or reboot.
+
+The updater checks the package size and GitHub-provided SHA-256 digest, then tests the version of each new program before replacing files. This relies on the GitHub release account and HTTPS. Releases are unsigned. The Pi updater extracts only the binaries and never runs the downloaded installer. Library data, pairing, settings, startup files and system packages are left alone. Use the installer for new dependencies or service changes. Cargo builds, read-only installations and unsupported platforms require a manual upgrade.
+
+The [independent update design and interactive Slint preview](docs/updates.md) describe possible future scheduling and separate controls for each program.
 
 [Build and test](.github/workflows/build.yml) runs on pushes to main, pull requests, version tags and manual runs. Open a run and download the artifact for your platform. GitHub may ask you to sign in. Extract the downloaded ZIP first.
 
@@ -204,13 +232,13 @@ The [independent update design and interactive Slint preview](docs/updates.md) s
 | --- | --- |
 | `simple-media-raspberry-pi-arm64` | Single-file installer with all three ARM64 programs |
 | `simple-media-linux-x64` | AppImage with mpv and FFprobe, Linux executables in a tar.gz archive and a separate SteamOS installer |
-| `simple-media-macos-arm64` | Apple Silicon executables in a tar.gz archive |
+| `simple-media-macos-arm64` | Apple Silicon executables for macOS 15 or newer in a tar.gz archive |
 | `simple-media-windows-x64` | Windows executables |
 
 Desktop binaries are unsigned. To build the AppImage on Ubuntu 22.04 x86-64, install `mpv`, `ffmpeg`, `curl` and `desktop-file-utils` alongside the native build dependencies. Run `cargo build --locked --release -p simple-media`, `bash packaging/bundle-appimage.sh` and `bash tests/appimage.sh dist/simple-media-linux-x64.AppImage`. The packaging script downloads checksum-pinned linuxdeploy and AppImage runtime builds.
 
 Version tags and manual workflow runs check [the latest stable mpv release](https://github.com/mpv-player/mpv/releases/latest) once. Windows and macOS embed the selected download URLs and checksums. Both runners test installation in temporary directories. Missing builds, bad checksums or a failed launch stop publication. Local and ordinary branch builds use [the checked-in versions and checksums](crates/client/mpv.json). Existing players stay in place. Linux uses distribution packages, including the build runner's mpv and FFprobe in the AppImage.
 
-Pushing a version tag such as `v0.2.0` publishes both installers, the AppImage, archives, Windows executables and `SHA256SUMS` to [GitHub Releases](https://github.com/rayx32/SimpleMediaServer/releases) after all builds pass.
+Before tagging, set the workspace version in `Cargo.toml` and refresh `Cargo.lock`. The updater expects a stable tag like `v0.2.0` and checks that each downloaded program reports the matching version, in this example `0.2.0`. Pushing the tag publishes both installers, the AppImage, archives, Windows executables and `SHA256SUMS` to [GitHub Releases](https://github.com/rayx32/SimpleMediaServer/releases) after all builds pass.
 
 Keep [release notes](docs/releases) in a Markdown file named after each tag, such as [v0.2.0.md](docs/releases/v0.2.0.md). Include highlights, download guidance and upgrade instructions. The workflow adds the actual mpv versions and a comparison with the previous release. If the file is missing, it uses the annotated tag message or lists commits since the previous tag.

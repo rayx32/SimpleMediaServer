@@ -214,6 +214,18 @@ local function tracks(kind)
     row('Timing   + 0.1s',function() mp.commandv('add','sub-delay','0.1') tell('Delay '..mp.get_property('sub-delay')..'s') end)
 end
 local function seek(n) mp.commandv('seek',tostring(n),'relative') end
+local function video_status()
+    -- hwdec is the request. hwdec-current reflects the decoder after fallback.
+    local hw=mp.get_property('hwdec-current')
+    local codec=mp.get_property('video-format','Video'):upper()
+    if codec=='H264' then codec='H.264' end
+    local software=hw=='no' or hw=='false'
+    local decoder='Waiting for decoder'
+    if software then decoder='Software decoding'
+    elseif hw then decoder='Hardware decoding   ·   '..hw end
+    return string.format('%s   ·   %s   ·   Video output (%s)',
+        codec,decoder,mp.get_property('current-vo','?')),software
+end
 local function input(a)
     if a=='fullscreen' then mp.commandv('cycle','fullscreen') return end
     until_time=mp.get_time()+3
@@ -265,6 +277,12 @@ local function draw()
             local y=135+(i-first)*55
             if choice==i then text(60,y,'❯',28,true) end
             text(94,y,rows[i].label,28,choice==i)
+        end
+        if panel=='Playback' then
+            text(60,482,video_status(),24,true)
+            text(60,524,string.format('Dropped frames   ·   %d at decoder   ·   %d at output',
+                mp.get_property_number('decoder-frame-drop-count',0),
+                mp.get_property_number('frame-drop-count',0)),23,false)
         end
         local paging=#rows>8 and 'LB / RB   Page       ' or ''
         text(60,647,'A   Select       B   Back       '..paging..choice..' / '..#rows,23,false)
@@ -319,7 +337,21 @@ mp.register_event('file-loaded',function()
         find(true)
     end
 end)
-mp.register_event('playback-restart',save)
+local reported
+mp.register_event('playback-restart',function()
+    if os.getenv('SM_PI4')=='1' then
+        local status,software=video_status()
+        if status~=reported then
+            local requested=mp.get_property('hwdec','?')
+            io.stderr:write('mpv requested ',requested,'   ·   ',clean(status),'\n')
+            if software and (requested=='drm-copy' or requested=='v4l2m2m-copy') then
+                tell('Hardware decoding unavailable   ·   Using software')
+            end
+            reported=status
+        end
+    end
+    save()
+end)
 mp.register_event('end-file',function(e)
     done=(e.reason=='eof' and duration>0 and position>=duration-5)
     save()

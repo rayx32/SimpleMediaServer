@@ -4,9 +4,11 @@ mod art;
 mod catalog;
 mod labels;
 mod mpv;
+mod pi;
 mod player;
 mod scan;
 mod ui;
+mod update;
 slint::include_modules!();
 
 use anyhow::{bail, Context, Result};

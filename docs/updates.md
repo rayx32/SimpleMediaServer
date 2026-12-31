@@ -1,6 +1,6 @@
 # Independent client and server updates
 
-**Design proposal with a runnable Slint preview.** The sample versions below are fictional. The installed apps still use the current [manual upgrade process](../README.md#github-builds).
+**Design proposal with a runnable Slint preview.** The sample versions below are fictional. The current app supports [user-initiated checks and installation](../README.md#github-builds) from **Settings → Check for updates**. The scheduling and independent switches below are proposals.
 
 Each client updates itself. The server updates once for everyone who uses it. Both default to **Ask first**. Turning off automatic updates keeps checks and prompts enabled.
 

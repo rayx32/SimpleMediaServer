@@ -309,6 +309,22 @@ echo '{"streams":[{"codec_name":"h264"}]}'
         self.command("stop", playback={"id": item, "session": play["session"]}, key=self.paired)
         self.assertEqual(fetch(tracks["VTT"])[0], 404)
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which("mpv"), "needs mpv and Lua")
+    def test_playback_reports_actual_decoder_after_fallback(self):
+        # The codec allowlist rules out hardware decoding even on a GPU runner.
+        movie = self.root / "test.mp4"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "color=s=160x90:r=5:d=1", "-c:v", "mpeg4", movie], check=True)
+        script = Path(__file__).resolve().parents[1] / "crates/client/src/controls.lua"
+        result = subprocess.run([
+            "mpv", "--no-config", "--no-terminal", "--no-load-scripts", "--vo=null",
+            "--ao=null", "--hwdec=auto", "--hwdec-codecs=h264", f"--script={script}", movie,
+        ], env=dict(self.env, SM_EXEC="/bin/true", SM_PI4="1"), capture_output=True,
+            timeout=10, check=True, text=True)
+        self.assertIn("mpv requested auto", result.stderr)
+        self.assertIn("Software decoding", result.stderr)
+        self.assertNotIn(str(movie), result.stderr)
+
     @unittest.skipUnless(os.name == "posix" and shutil.which("mpv"), "needs mpv and Unix IPC")
     def test_subtitle_menu(self):
         movies = self.root / "movies"

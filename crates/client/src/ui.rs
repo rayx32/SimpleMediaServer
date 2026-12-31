@@ -3,15 +3,16 @@ use crate::{
     api::{Api, Update},
     art::{Artwork, ArtworkState},
     labels::{self, clock, count, episode_label, progress, season_label},
-    mpv,
+    mpv, pi,
     player::Player,
     scan::{Scan, ScanMenu},
+    update::{Status, Updates, VERSION},
     Rail, Theatre, Tile,
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use simple_media_shared::{Admin, Library, MediaItem, Show, SECRET_KEYS};
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::collections::HashMap;
 use std::{
     cell::RefCell,
@@ -81,6 +82,7 @@ enum TaskResult {
 }
 
 struct Menu {
+    update: bool,
     match_target: Option<MatchTarget>,
     play_after_install: Option<(i64, bool)>,
     scan: Option<ScanMenu>,
@@ -90,6 +92,16 @@ struct Menu {
     synopsis: String,
     i: usize,
 }
+impl Menu {
+    fn page_size(&self) -> usize {
+        if self.rows.len() == 7 && self.scan.is_none() && self.synopsis.is_empty() {
+            7
+        } else {
+            6
+        }
+    }
+}
+
 struct Entry {
     key: String,
     title: String,
@@ -183,6 +195,31 @@ fn empty(label: &str, detail: &str) -> Tile {
 fn page(n: usize, cap: usize) -> usize {
     n / cap * cap
 }
+
+// Replacing a whole model invalidates Slint's repeated items, including
+// cached card textures. Update just the rows whose contents changed.
+fn update_rows<T: Clone + PartialEq + 'static>(model: ModelRc<T>, rows: Vec<T>) -> ModelRc<T> {
+    if model.row_count() != rows.len() {
+        return ModelRc::new(VecModel::from(rows));
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if model.row_data(index).as_ref() != Some(&row) {
+            model.set_row_data(index, row);
+        }
+    }
+    model
+}
+
+fn update_cards(previous: Option<Rail>, rail: &mut Rail, cards: Vec<Tile>) {
+    // A slide still holds the outgoing page. Only update a page in place
+    // when it is the same shelf and the same range of cards.
+    let model = previous
+        .filter(|r| r.section == rail.section && r.start == rail.start && r.columns == rail.columns)
+        .map(|r| r.cards)
+        .unwrap_or_default();
+    rail.cards = update_rows(model, cards);
+}
+
 fn strval<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
@@ -192,6 +229,7 @@ struct Ui {
     preferences: Value,
     status: String,
     scan: Scan,
+    updates: Updates,
     polling: Option<mpsc::Receiver<Result<Update>>>,
     all: Vec<MediaItem>,
     shows: HashMap<String, Show>,
@@ -220,6 +258,7 @@ impl Ui {
     }
     fn menu(&mut self, t: &str, d: &str, rows: Vec<Row>) {
         self.stack.push(Menu {
+            update: false,
             match_target: None,
             play_after_install: None,
             scan: None,
@@ -246,7 +285,10 @@ impl Ui {
         if self.entry.take().is_some() {
             return;
         }
-        if self.stack.pop().is_some() {
+        if let Some(menu) = self.stack.pop() {
+            if menu.update {
+                self.updates.dismiss();
+            }
             return;
         }
         if self.guide.take().is_some() || self.home.grid_cursor.take().is_some() {
@@ -451,13 +493,16 @@ impl Ui {
             }
             w.set_summary(summary.into());
             w.set_meta(desc.into());
-            w.set_focus_index((p.i % 6) as i32);
+            w.set_focus_index((p.i % p.page_size()) as i32);
             tiles = p
                 .rows
                 .iter()
-                .skip(page(p.i, 6))
-                .take(6)
+                .skip(page(p.i, p.page_size()))
+                .take(p.page_size())
                 .map(|r| {
+                    if r.2 == "updates" {
+                        return empty(&r.0, &self.updates.detail());
+                    }
                     if r.2 == "folder" {
                         let label =
                             r.3.parse::<i64>()
@@ -488,7 +533,7 @@ impl Ui {
         } else {
             tiles = self.render_library(w);
         }
-        w.set_tiles(ModelRc::new(VecModel::from(tiles)));
+        w.set_tiles(update_rows(w.get_tiles(), tiles));
     }
     fn render_library(&self, w: &Theatre) -> Vec<Tile> {
         w.set_focus_index(self.focus);
@@ -523,11 +568,13 @@ impl Ui {
         }
         // Home keeps one page per nonempty shelf. Search and Browse all use
         // a single rail without changing the stored Home scroll position.
+        let previous = w.get_rails();
         let rails = shelves
             .iter()
             .enumerate()
             .filter(|(i, shelf)| *i == active || (featured && !shelf.items.is_empty()))
-            .map(|(i, _)| self.render_rail(i, grid, featured))
+            .enumerate()
+            .map(|(row, (i, _))| self.render_rail(i, grid, featured, previous.row_data(row)))
             .collect::<Vec<_>>();
         if featured {
             let row = rails
@@ -548,7 +595,7 @@ impl Ui {
                 }
             }
         }
-        w.set_rails(ModelRc::new(VecModel::from(rails)));
+        w.set_rails(update_rows(previous, rails));
         w.set_empty_action(
             if self.home.current().is_some() {
                 ""
@@ -563,7 +610,13 @@ impl Ui {
         );
         vec![]
     }
-    fn render_rail(&self, index: usize, grid: Option<usize>, featured: bool) -> Rail {
+    fn render_rail(
+        &self,
+        index: usize,
+        grid: Option<usize>,
+        featured: bool,
+        previous: Option<Rail>,
+    ) -> Rail {
         let shelf = &self.home.shelves[index];
         let columns = if grid.is_some() {
             GRID_COLUMNS
@@ -590,7 +643,7 @@ impl Ui {
             .take(limit)
             .map(|&i| self.card(&self.all[i], recent, featured && !recent))
             .collect::<Vec<_>>();
-        Rail {
+        let mut rail = Rail {
             label: label.into(),
             section: index as i32,
             columns: columns as i32,
@@ -598,8 +651,10 @@ impl Ui {
             full_count: shelf.items.len() as i32,
             start: start as i32,
             cursor: grid.unwrap_or(shelf.cursor) as i32,
-            cards: ModelRc::new(VecModel::from(cards)),
-        }
+            cards: Default::default(),
+        };
+        update_cards(previous, &mut rail, cards);
+        rail
     }
     fn render_feature(&self, w: &Theatre, recent: bool) {
         let Some(m) = self.current() else {
@@ -739,7 +794,57 @@ impl Ui {
             })
             .collect()
     }
+    fn update_menu(&mut self) {
+        if self.stack.last().is_some_and(|m| m.update) {
+            self.stack.pop();
+        }
+        let mut rows = vec![row("Back", "", "back", "")];
+        let mut summary = String::new();
+        let title = match &self.updates.status {
+            Status::Idle => return,
+            Status::Checking => "Checking GitHub…".into(),
+            Status::Current => "You’re up to date".into(),
+            Status::Available(offer) => {
+                summary = format!("{} Installation waits until playback ends.", offer.scope);
+                rows = vec![
+                    row("Not now", "", "back", ""),
+                    row(
+                        "Download and install",
+                        format!("{:.1} MB", offer.size as f64 / 1_000_000.0),
+                        "approve-update",
+                        "",
+                    ),
+                ];
+                format!("Update to {}?", offer.tag)
+            }
+            Status::Downloading(_) => {
+                summary = "Keep Simple Media open while you browse or watch a video.".into();
+                rows = vec![row("Keep browsing", "", "back", "")];
+                self.updates.detail()
+            }
+            Status::Installed(_) => {
+                summary =
+                    "You can keep watching. The new version starts on your next launch.".into();
+                self.updates.detail()
+            }
+            Status::Failed(reason) => {
+                summary = reason.clone();
+                rows.push(row("Try again", "", "updates", ""));
+                "Couldn’t update Simple Media".into()
+            }
+        };
+        self.menu(
+            &title,
+            &format!("Simple Media  ·  Running v{VERSION}  ·  GitHub Releases"),
+            rows,
+        );
+        let menu = self.stack.last_mut().unwrap();
+        menu.update = true;
+        menu.synopsis = summary;
+    }
+
     fn settings(&mut self) {
+        let check = row("Check for updates", "", "updates", "");
         if self.api.remote {
             self.menu(
                 "Remote library",
@@ -748,6 +853,7 @@ impl Ui {
                     row("Refresh library", "Sync", "remote", ""),
                     row("Library token", "Replace", "pair", ""),
                     row("Playback & controls", "Inputs and shortcuts", "help", ""),
+                    check,
                     row("Exit to desktop", "", "quit", ""),
                 ],
             );
@@ -763,6 +869,7 @@ impl Ui {
                 row("USB drives", "Mount and disconnect", "drives", ""),
                 row("Online services", "Artwork and subtitles", "providers", ""),
                 row("Playback & controls", "Inputs and shortcuts", "help", ""),
+                check,
                 row("Exit and power", "›", "power", ""),
             ],
         )
@@ -1040,7 +1147,13 @@ impl Ui {
         Ok(())
     }
     fn play(&mut self, id: i64, resume: bool, executable: &Path) -> Result<()> {
-        self.player = Some(Player::start(&self.api, id, resume, executable)?);
+        // Installation can finish after the user has moved to another title.
+        let item = self
+            .all
+            .iter()
+            .find(|m| m.id == id)
+            .context("Video no longer in library")?;
+        self.player = Some(Player::start(&self.api, item, resume, executable)?);
         self.stack.clear();
         self.info("Starting playback…");
         Ok(())
@@ -1065,6 +1178,14 @@ impl Ui {
         };
         let (label, _, op, s) = p.rows[p.i].clone();
         match op {
+            "updates" => {
+                self.updates.check(self.api.remote);
+                self.update_menu();
+            }
+            "approve-update" => {
+                self.updates.approve();
+                self.update_menu();
+            }
             "pair" => self.edit("pair", "Library token", "", true),
             "remote" => {
                 self.stack.clear();
@@ -1480,8 +1601,8 @@ impl Ui {
                 "ok" => self.choose()?,
                 "up" | "left" => p.i = (p.i + len - 1) % len,
                 "down" | "right" => p.i = (p.i + 1) % len,
-                "prev" => p.i = p.i.saturating_sub(6),
-                "next" => p.i = (p.i + 6).min(len - 1),
+                "prev" => p.i = p.i.saturating_sub(p.page_size()),
+                "next" => p.i = (p.i + p.page_size()).min(len - 1),
                 _ => {}
             }
             return Ok(());
@@ -1589,7 +1710,7 @@ impl Ui {
         if let Some(e) = self.entry.as_mut() {
             e.selected = i as usize;
         } else if let Some(p) = self.stack.last_mut() {
-            p.i = (page(p.i, 6) + i as usize).min(p.rows.len() - 1);
+            p.i = (page(p.i, p.page_size()) + i as usize).min(p.rows.len() - 1);
         } else if i <= -20 {
             let r = (-20 - i) as usize;
             if !self.home.shelves.get(r).is_some_and(|s| s.has_more()) {
@@ -1800,6 +1921,26 @@ impl Ui {
             }
             return Ok(());
         }
+        if self.updates.poll() {
+            if self.stack.last().is_some_and(|m| m.update) {
+                self.update_menu();
+                self.render(w);
+            } else if self.entry.is_none() {
+                if !matches!(self.updates.status, Status::Downloading(_)) {
+                    self.info(format!(
+                        "{}  ·  Settings → Check for updates",
+                        self.updates.detail()
+                    ));
+                    self.render(w);
+                } else if self
+                    .stack
+                    .last()
+                    .is_some_and(|m| m.rows.iter().any(|r| r.2 == "updates"))
+                {
+                    self.render(w);
+                }
+            }
+        }
         if let Some(done) = self.pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.pending = None;
             self.result(done?)?;
@@ -1850,13 +1991,16 @@ impl Ui {
     }
 }
 pub fn run(api: Api, fullscreen: bool) -> Result<()> {
+    pi::select_renderer()?;
     let w = Theatre::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+    pi::report_renderer(w.window());
     let mut app = Ui {
         artwork: Artwork::new(api.clone()),
         api,
         preferences: Value::Null,
         status: String::new(),
         scan: Scan::default(),
+        updates: Updates::default(),
         polling: None,
         all: Vec::new(),
         shows: HashMap::new(),
@@ -2037,6 +2181,36 @@ pub fn run(api: Api, fullscreen: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_updates_reuse_the_page_but_leave_sliding_pages_intact() {
+        let mut rail = Rail {
+            columns: 2,
+            ..Default::default()
+        };
+        let cards = || vec![empty("First", ""), empty("Second", "")];
+        update_cards(None, &mut rail, cards());
+        let page = rail.cards.clone();
+        rail.cursor = 1;
+        update_cards(Some(rail.clone()), &mut rail, cards());
+        assert_eq!(rail.cards, page);
+
+        let mut changed = cards();
+        changed[1].progress = 0.5;
+        update_cards(Some(rail.clone()), &mut rail, changed);
+        assert_eq!(page.row_data(1).unwrap().progress, 0.5);
+
+        let previous = rail.clone();
+        rail.start = 2;
+        update_cards(
+            Some(previous),
+            &mut rail,
+            vec![empty("Third", ""), empty("Fourth", "")],
+        );
+        assert_ne!(rail.cards, page);
+        assert_eq!(page.row_data(0).unwrap().label, "First");
+        assert_eq!(rail.cards.row_data(0).unwrap().label, "Third");
+    }
 
     #[test]
     fn manual_matches_use_the_original_movie_or_series() {

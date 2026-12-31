@@ -14,8 +14,11 @@ gilrs = "0.11"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-2"] }
 
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+base64 = "0.23"
+flate2 = "1"
 ring = "0.17"
+semver = "1"
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 
 [build-dependencies]

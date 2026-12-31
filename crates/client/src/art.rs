@@ -63,7 +63,10 @@ pub struct Artwork {
 }
 impl Artwork {
     pub fn new(api: Api) -> Self {
-        let (request, rx) = mpsc::sync_channel::<Key>(16);
+        // Each result triggers a render that requests the current selection
+        // first. Keep just one request ahead of the decoder so old pages can't
+        // hold up the latest backdrop or episode still during fast navigation.
+        let (request, rx) = mpsc::sync_channel::<Key>(1);
         let (tx, ready) = mpsc::sync_channel(2);
         thread::spawn(move || {
             for key in rx {

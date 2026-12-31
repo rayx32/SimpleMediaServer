@@ -32,6 +32,7 @@ done
 test "$(grep -c 'simple-media-session' "$HOME/.config/labwc/autostart")" -eq 1
 grep -q 'existing command' "$HOME/.config/labwc/autostart"
 grep -q 'sudo raspi-config nonint do_boot_behaviour B4' calls
+grep -q 'sudo apt-get install .*mpv ffmpeg .*libegl-mesa0 .*libgl1-mesa-dri libwayland-egl1' calls
 grep -q 'systemctl --user enable simple-media-server.service' calls
 grep -q 'systemctl --user restart simple-media-client.service' calls
 test -s "$HOME/.local/share/applications/simple-media.desktop"
