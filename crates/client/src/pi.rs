@@ -2,6 +2,9 @@
 use slint::{GraphicsAPI, RenderingState};
 use std::{env, ffi::CStr, fs, path::Path, sync::LazyLock};
 
+#[cfg(target_os = "linux")]
+pub mod refresh;
+
 fn is_pi4(compatible: &str) -> bool {
     // The device tree contains a NUL-separated list of board and SoC IDs.
     compatible
@@ -22,19 +25,31 @@ pub fn wayland() -> bool {
 
 // A display preference belongs to the player, including when paired over SSH.
 const COMPAT_FILE: &str = "4k-compatibility";
+const LIMIT_FILE: &str = "4k-60hz";
 
 pub fn automatic_4k(home: &Path) -> bool {
     !home.join(COMPAT_FILE).exists()
 }
 
-pub fn toggle_4k(home: &Path) -> std::io::Result<()> {
-    let file = home.join(COMPAT_FILE);
-    if automatic_4k(home) {
-        fs::File::create_new(file)?;
-    } else {
+pub fn limit_refresh(home: &Path) -> bool {
+    home.join(LIMIT_FILE).exists()
+}
+
+fn toggle(file: std::path::PathBuf) -> std::io::Result<()> {
+    if file.exists() {
         fs::remove_file(file)?;
+    } else {
+        fs::File::create_new(file)?;
     }
     Ok(())
+}
+
+pub fn toggle_4k(home: &Path) -> std::io::Result<()> {
+    toggle(home.join(COMPAT_FILE))
+}
+
+pub fn toggle_refresh(home: &Path) -> std::io::Result<()> {
+    toggle(home.join(LIMIT_FILE))
 }
 
 pub fn select_renderer() -> anyhow::Result<()> {
@@ -92,9 +107,16 @@ mod tests {
         let local = tempfile::tempdir()?;
         let paired = tempfile::tempdir()?;
         assert!(automatic_4k(local.path()));
+        assert!(!limit_refresh(local.path()));
+        toggle_refresh(local.path())?;
+        assert!(limit_refresh(local.path()));
+        assert!(!limit_refresh(paired.path()));
         toggle_4k(local.path())?;
         assert!(!automatic_4k(local.path()));
         assert!(automatic_4k(paired.path()));
+        assert!(limit_refresh(local.path()));
+        toggle_refresh(local.path())?;
+        assert!(!limit_refresh(local.path()));
         toggle_4k(local.path())?;
         assert!(automatic_4k(local.path()));
         Ok(())

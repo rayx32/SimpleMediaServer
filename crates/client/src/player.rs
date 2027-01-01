@@ -10,6 +10,8 @@ use std::{
 };
 
 pub struct Player {
+    #[cfg(target_os = "linux")]
+    _refresh: Option<Box<pi::refresh::Limit>>,
     session: ActiveSession,
     child: Child,
     ipc: PathBuf,
@@ -29,7 +31,7 @@ impl Drop for ActiveSession {
     }
 }
 // Scope movies often have the letterbox bars cropped off (3840x1600).
-fn direct_candidate(pi4: bool, wayland: bool, codec: &str, width: i64, height: i64) -> bool {
+fn pi_4k_hevc(pi4: bool, wayland: bool, codec: &str, width: i64, height: i64) -> bool {
     pi4 && wayland && codec == "hevc" && (width >= 3840 || height >= 2160)
 }
 
@@ -147,8 +149,8 @@ impl Player {
         .env_remove("SM_TUNNEL_PORT");
         let wayland = pi::wayland();
         video_output(&mut cmd, *pi::PI4, wayland, &item.codec);
-        let direct = direct_candidate(*pi::PI4, wayland, &item.codec, item.width, item.height)
-            && pi::automatic_4k(&api.home);
+        let pi_4k = pi_4k_hevc(*pi::PI4, wayland, &item.codec, item.width, item.height);
+        let direct = pi_4k && pi::automatic_4k(&api.home);
         if direct {
             // The startup hook can check mpv's version and output support
             // before selecting DMA-BUF, without a separate probe process.
@@ -169,9 +171,19 @@ impl Player {
             cmd.arg(format!("--include={}", path(&headers)?));
         }
         cmd.arg("--").arg(movie);
+        // Switch before mpv opens its window. Keep one display mode across a
+        // direct-output retry, and restore it even if launching mpv fails.
+        #[cfg(target_os = "linux")]
+        let refresh = if pi_4k && pi::limit_refresh(&api.home) {
+            pi::refresh::Limit::start()
+        } else {
+            None
+        };
         let child = cmd.spawn().context("Could not start mpv.")?;
         cmd.env_remove("SM_PI4_DIRECT");
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            _refresh: refresh,
             child,
             ipc,
             session,
@@ -268,15 +280,15 @@ mod tests {
     #[test]
     fn direct_output_is_only_for_pi_4k_hevc_on_wayland() {
         for (width, height) in [(3840, 2160), (3840, 1600), (4096, 1716)] {
-            assert!(direct_candidate(true, true, "hevc", width, height));
-            assert!(!direct_candidate(false, true, "hevc", width, height));
-            assert!(!direct_candidate(true, false, "hevc", width, height));
+            assert!(pi_4k_hevc(true, true, "hevc", width, height));
+            assert!(!pi_4k_hevc(false, true, "hevc", width, height));
+            assert!(!pi_4k_hevc(true, false, "hevc", width, height));
             for other in ["h264", "av1", "vp9", ""] {
-                assert!(!direct_candidate(true, true, other, width, height));
+                assert!(!pi_4k_hevc(true, true, other, width, height));
             }
         }
         for (width, height) in [(1920, 1080), (2560, 1440), (0, 0)] {
-            assert!(!direct_candidate(true, true, "hevc", width, height));
+            assert!(!pi_4k_hevc(true, true, "hevc", width, height));
         }
     }
 

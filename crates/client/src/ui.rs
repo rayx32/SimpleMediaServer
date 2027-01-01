@@ -866,9 +866,15 @@ impl Ui {
                 "Compatibility"
             };
             rows.insert(0, row("4K HEVC output", mode, "4k-output", ""));
+            let refresh = if pi::limit_refresh(&self.api.home) {
+                "Limit to 60 Hz"
+            } else {
+                "Desktop rate"
+            };
+            rows.insert(1, row("4K HEVC refresh rate", refresh, "4k-refresh", ""));
             self.menu(
                 "Playback & controls",
-                "Choose Compatibility if a 4K picture is blank or the colours look wrong.",
+                "Try 60 Hz for brief blackouts or Compatibility for a blank or discoloured picture.",
                 rows,
             );
         } else {
@@ -1482,11 +1488,18 @@ impl Ui {
             }
             "quit" => slint::quit_event_loop()?,
             "help" => self.controls(),
-            "4k-output" => {
-                pi::toggle_4k(&self.api.home)?;
+            "4k-output" | "4k-refresh" => {
+                let selected = p.i;
+                if op == "4k-output" {
+                    pi::toggle_4k(&self.api.home)?;
+                    self.info("Applies the next time you play a 4K HEVC video.");
+                } else {
+                    pi::toggle_refresh(&self.api.home)?;
+                    self.info("Only during 4K HEVC playback. The desktop rate returns on exit.");
+                }
                 self.stack.pop();
                 self.controls();
-                self.info("Applies the next time you play a 4K HEVC video.");
+                self.stack.last_mut().unwrap().i = selected;
             }
             "credits" => {
                 let mut credits = vec![

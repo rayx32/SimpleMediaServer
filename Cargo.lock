@@ -3987,7 +3987,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simple-media"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "simple-media-client",
@@ -3996,7 +3996,7 @@ dependencies = [
 
 [[package]]
 name = "simple-media-client"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64",
@@ -4013,12 +4013,14 @@ dependencies = [
  "tar",
  "tempfile",
  "ureq",
+ "wayland-client",
+ "wayland-protocols-wlr",
  "which",
 ]
 
 [[package]]
 name = "simple-media-server"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4037,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "simple-media-shared"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "dirs",

@@ -21,6 +21,10 @@ semver = "1"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
 [build-dependencies]
 serde_json.workspace = true
 slint-build = "=1.19.1"

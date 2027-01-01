@@ -95,6 +95,12 @@ During playback, press **Menu** on the controller or **F1** on the keyboard. Che
 
 Direct output needs Wayland, mpv 0.36 or newer with `dmabuf-wayland`, and compositor support for the decoded buffer format. Older mpv versions use OpenGL to keep menus and subtitles visible. X11 uses OpenGL as well. If direct output fails to start, the client retries once with `drm-copy` at the original start or resume position.
 
+If playback is smooth but the picture briefly blacks out on a high refresh rate display, keep **4K HEVC output** on **Automatic** and try **Settings → Playback & controls → 4K HEVC refresh rate → Limit to 60 Hz**. During the same scene, press **Menu / F1** and check the display rate. On a 1080p 120 Hz desktop, look for 60 or 59.94 Hz with `drm` and `dmabuf-wayland`. Choose **Desktop rate** to turn the limit off.
+
+The limit applies to 4K HEVC movies and episodes, including paired playback. It requires a single display and a Wayland compositor supporting wlr output management. The player requests an advertised mode at the current resolution only if the desktop runs above 60 Hz. If no matching mode is available, the player keeps the desktop rate. Switching rates can briefly blank the screen at the start and end. The player restores the original mode on exit unless you changed modes or reconnected the display during playback. It does not edit your desktop configuration.
+
+![Pi playback settings with automatic output and the temporary 60 Hz limit enabled](docs/pi-refresh.png)
+
 If the picture is blank or colours look wrong, stop playback and switch **Settings → Playback & controls → 4K HEVC output** to **Compatibility**. The switch appears on Pi 4B Wayland clients. Choose **Automatic** to try direct output again.
 
 If the menu shows **Software decoding**, check the installed mpv and FFmpeg packages on the client. Use Raspberry Pi OS packages with Pi video support. The available decoders also depend on the file's resolution and profile. The [mpv manual](https://mpv.io/manual/stable/#options-hwdec) describes these modes and fallback behavior.
@@ -102,7 +108,7 @@ If the menu shows **Software decoding**, check the installed mpv and FFmpeg pack
 For a client launched at sign-in, run these commands on the Pi after testing a video.
 
 ```sh
-journalctl --user -b -u simple-media-client.service | grep -E 'Slint OpenGL|mpv requested|direct 4K'
+journalctl --user -b -u simple-media-client.service | grep -E 'Slint OpenGL|mpv requested|direct 4K|4K playback|4K refresh|desktop refresh'
 mpv --no-config --hwdec=help | grep -E 'v4l2m2m-copy|drm'
 mpv --no-config --vo=help | grep dmabuf-wayland
 ```
