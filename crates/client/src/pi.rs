@@ -1,6 +1,6 @@
 //! The client device determines rendering and decoding, even for a paired library.
 use slint::{GraphicsAPI, RenderingState};
-use std::{env, ffi::CStr, fs, sync::LazyLock};
+use std::{env, ffi::CStr, fs, path::Path, sync::LazyLock};
 
 fn is_pi4(compatible: &str) -> bool {
     // The device tree contains a NUL-separated list of board and SoC IDs.
@@ -15,6 +15,27 @@ pub static PI4: LazyLock<bool> = LazyLock::new(|| {
             .or_else(|_| fs::read_to_string("/sys/firmware/devicetree/base/compatible"))
             .is_ok_and(|ids| is_pi4(&ids))
 });
+
+pub fn wayland() -> bool {
+    env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
+}
+
+// A display preference belongs to the player, including when paired over SSH.
+const COMPAT_FILE: &str = "4k-compatibility";
+
+pub fn automatic_4k(home: &Path) -> bool {
+    !home.join(COMPAT_FILE).exists()
+}
+
+pub fn toggle_4k(home: &Path) -> std::io::Result<()> {
+    let file = home.join(COMPAT_FILE);
+    if automatic_4k(home) {
+        fs::File::create_new(file)?;
+    } else {
+        fs::remove_file(file)?;
+    }
+    Ok(())
+}
 
 pub fn select_renderer() -> anyhow::Result<()> {
     if *PI4 && env::var_os("SLINT_BACKEND").is_none() {
@@ -65,6 +86,19 @@ pub fn report_renderer(window: &slint::Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compatibility_is_local_to_the_player() -> anyhow::Result<()> {
+        let local = tempfile::tempdir()?;
+        let paired = tempfile::tempdir()?;
+        assert!(automatic_4k(local.path()));
+        toggle_4k(local.path())?;
+        assert!(!automatic_4k(local.path()));
+        assert!(automatic_4k(paired.path()));
+        toggle_4k(local.path())?;
+        assert!(automatic_4k(local.path()));
+        Ok(())
+    }
 
     #[test]
     fn identifies_the_board_not_the_architecture() {

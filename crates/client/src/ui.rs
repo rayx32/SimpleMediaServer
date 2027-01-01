@@ -843,6 +843,39 @@ impl Ui {
         menu.synopsis = summary;
     }
 
+    fn controls(&mut self) {
+        let mut rows = vec![
+            row("A / Enter · Select or pause", "B / Esc · Back", "back", ""),
+            row("View / I · Title options", "Y / Slash · Search", "back", ""),
+            row("X / G · Browse all", "Over 20 titles", "back", ""),
+            row(
+                "Left / Right · Switch season",
+                "A / Enter · Play",
+                "back",
+                "",
+            ),
+            row("During playback · X / S", "Subtitles", "back", ""),
+            row("During playback · Y / A", "Audio tracks", "back", ""),
+            row("Menu / F1 · Settings", "F11 · Full screen", "back", ""),
+            row("LB / RB · Page", "D-pad · Navigate", "back", ""),
+        ];
+        if *pi::PI4 && pi::wayland() {
+            let mode = if pi::automatic_4k(&self.api.home) {
+                "Automatic"
+            } else {
+                "Compatibility"
+            };
+            rows.insert(0, row("4K HEVC output", mode, "4k-output", ""));
+            self.menu(
+                "Playback & controls",
+                "Choose Compatibility if a 4K picture is blank or the colours look wrong.",
+                rows,
+            );
+        } else {
+            self.menu("Controls", "Press B or Escape to return", rows);
+        }
+    }
+
     fn settings(&mut self) {
         let check = row("Check for updates", "", "updates", "");
         if self.api.remote {
@@ -1448,25 +1481,13 @@ impl Ui {
                 )
             }
             "quit" => slint::quit_event_loop()?,
-            "help" => self.menu(
-                "Controls",
-                "Press B or Escape to return",
-                vec![
-                    row("A / Enter · Select or pause", "B / Esc · Back", "back", ""),
-                    row("View / I · Title options", "Y / Slash · Search", "back", ""),
-                    row("X / G · Browse all", "Over 20 titles", "back", ""),
-                    row(
-                        "Left / Right · Switch season",
-                        "A / Enter · Play",
-                        "back",
-                        "",
-                    ),
-                    row("During playback · X / S", "Subtitles", "back", ""),
-                    row("During playback · Y / A", "Audio tracks", "back", ""),
-                    row("Menu / F1 · Settings", "F11 · Full screen", "back", ""),
-                    row("LB / RB · Page", "D-pad · Navigate", "back", ""),
-                ],
-            ),
+            "help" => self.controls(),
+            "4k-output" => {
+                pi::toggle_4k(&self.api.home)?;
+                self.stack.pop();
+                self.controls();
+                self.info("Applies the next time you play a 4K HEVC video.");
+            }
             "credits" => {
                 let mut credits = vec![
                     row("TMDB", "Movie and TV metadata", "back", ""),

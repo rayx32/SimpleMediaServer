@@ -7,6 +7,30 @@ local panel, rows, choice, message, until_time = nil, {}, 1, '', 0
 local position, duration, started, done = 0, 0, false, false
 local current_request = 0
 local track_dir = os.getenv('SM_TRACK_DIR')
+local direct_pending
+if track_dir and os.getenv('SM_PI4_DIRECT')=='1' then
+    -- mpv 0.35's DMA-BUF output has no OSD or subtitles. Keep the normal
+    -- GPU output on older builds and on builds missing this driver.
+    local major,minor=mp.get_property('mpv-version',''):match('(%d+)%.(%d+)')
+    if major and (tonumber(major)>0 or tonumber(minor)>=36) then
+        mp.add_hook('on_preloaded',50,function()
+            -- Try sending decoded buffers straight to the compositor. A
+            -- successful VO init alone doesn't guarantee it accepts them.
+            local path=utils.join_path(track_dir,'direct-pending')
+            local marker=io.open(path,'w')
+            if not marker then return end
+            marker:close()
+            if mp.set_property('hwdec','drm') and mp.set_property('vo','dmabuf-wayland') then
+                direct_pending=path
+                io.stderr:write('mpv trying direct 4K output (dmabuf-wayland)\n')
+            else
+                mp.set_property('hwdec','drm-copy')
+                mp.set_property('vo','gpu,')
+                os.remove(path)
+            end
+        end)
+    end
+end
 local sidecars, labels = {}, {}
 local manifest = track_dir and io.open(utils.join_path(track_dir,'sidecars.json'),'r')
 if manifest then
@@ -223,7 +247,8 @@ local function video_status()
     local decoder='Waiting for decoder'
     if software then decoder='Software decoding'
     elseif hw then decoder='Hardware decoding   ·   '..hw end
-    return string.format('%s   ·   %s   ·   Video output (%s)',
+    return string.format('%s×%s   ·   %s   ·   %s   ·   Video output (%s)',
+        mp.get_property('width','?'),mp.get_property('height','?'),
         codec,decoder,mp.get_property('current-vo','?')),software
 end
 local function input(a)
@@ -260,7 +285,16 @@ local function input(a)
         tell('Volume '..math.floor(mp.get_property_number('volume'))..'%')
     end
 end
+-- Redrawing a full-screen menu at 4K is expensive, especially if a rising
+-- drop count invalidates it on every timer tick. Keep input responsive and
+-- sample only the statistics once per second.
+local next_stats, drops, rates = 0, '', ''
 local function draw()
+    local now=mp.get_time()
+    if not panel and until_time<=now and not mp.get_property_bool('pause') then
+        if overlay.data~='' then overlay.data='' overlay:update() end
+        return
+    end
     local w,h=mp.get_osd_size()
     if not w or h<=0 then return end
     local width=720*w/h
@@ -280,13 +314,22 @@ local function draw()
         end
         if panel=='Playback' then
             text(60,482,video_status(),24,true)
-            text(60,524,string.format('Dropped frames   ·   %d at decoder   ·   %d at output',
-                mp.get_property_number('decoder-frame-drop-count',0),
-                mp.get_property_number('frame-drop-count',0)),23,false)
+            if now>=next_stats then
+                next_stats=now+1
+                drops=string.format('Dropped frames   ·   %d at decoder   ·   %d at output',
+                    mp.get_property_number('decoder-frame-drop-count',0),
+                    mp.get_property_number('frame-drop-count',0))
+                local fps=mp.get_property_number('container-fps',0)
+                local hz=mp.get_property_number('display-fps',0)
+                rates=fps>0 and string.format('Video   %.2f fps',fps) or ''
+                if hz>0 then rates=rates..string.format('     Display   %.2f Hz',hz) end
+            end
+            text(60,524,drops,23,false)
+            if rates~='' then text(60,564,rates,23,false) end
         end
         local paging=#rows>8 and 'LB / RB   Page       ' or ''
         text(60,647,'A   Select       B   Back       '..paging..choice..' / '..#rows,23,false)
-    elseif until_time>mp.get_time() or mp.get_property_bool('pause') then
+    else
         local fraction=math.min(1,position/math.max(1,duration))
         local function bar(x,color)
             lines[#lines+1]=string.format('{\\an7\\pos(50,620)\\bord0\\1c&H%s&\\p1}m 0 0 l %d 0 %d 6 0 6',color,x,x)
@@ -299,7 +342,7 @@ local function draw()
         text(535,647,'Y    Audio',26,false)
         text(750,647,'B    Stop',26,false)
     end
-    if message~='' and until_time>mp.get_time() then text(50,9,message,24,true) end
+    if message~='' and until_time>now then text(50,9,message,24,true) end
     local content=table.concat(lines,'\n')
     if content~=overlay.data then overlay.data=content overlay:update() end
 end
@@ -328,17 +371,33 @@ mp.add_forced_key_binding('MOUSE_MOVE','sm-move',function()until_time=mp.get_tim
 mp.observe_property('time-pos','number',function(_,v) if v then position=v end end)
 mp.observe_property('duration','number',function(_,v) if v then duration=v end end)
 mp.observe_property('pause','bool',function(_,v) if v then save() end end)
-mp.register_event('file-loaded',function()
+local function start_playback(direct)
     started=true
-    until_time=mp.get_time()+3
+    -- Leave the video surface unobstructed for compositor scanout. The
+    -- transport bar is still available immediately on input.
+    if not direct then until_time=mp.get_time()+3 end
     if os.getenv('SM_AUTOSUB')=='yes' then
         if #sidecars>0 then return end
         for _,t in ipairs(mp.get_property_native('track-list',{})) do if t.type=='sub' then return end end
         find(true)
     end
+end
+mp.register_event('file-loaded',function()
+    -- A failed direct attempt must not overwrite the resume point or
+    -- trigger a second online subtitle search.
+    if not direct_pending then start_playback() end
 end)
 local reported
 mp.register_event('playback-restart',function()
+    if direct_pending then
+        if mp.get_property('hwdec-current')~='drm' or mp.get_property('current-vo')~='dmabuf-wayland' then
+            mp.commandv('quit','2')
+            return
+        end
+        os.remove(direct_pending)
+        direct_pending=nil
+        start_playback(true)
+    end
     if os.getenv('SM_PI4')=='1' then
         local status,software=video_status()
         if status~=reported then

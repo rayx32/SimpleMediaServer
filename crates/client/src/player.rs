@@ -1,4 +1,4 @@
-use crate::{api::Api, pi::PI4};
+use crate::{api::Api, pi};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
 use simple_media_shared::{path, Command as Op, MediaItem, Playback, Session};
@@ -10,9 +10,10 @@ use std::{
 };
 
 pub struct Player {
-    _session: ActiveSession,
+    session: ActiveSession,
     child: Child,
     ipc: PathBuf,
+    retry: Option<Command>,
 }
 struct ActiveSession {
     api: Api,
@@ -27,14 +28,19 @@ impl Drop for ActiveSession {
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
+// Scope movies often have the letterbox bars cropped off (3840x1600).
+fn direct_candidate(pi4: bool, wayland: bool, codec: &str, width: i64, height: i64) -> bool {
+    pi4 && wayland && codec == "hevc" && (width >= 3840 || height >= 2160)
+}
+
 fn video_output(cmd: &mut Command, pi4: bool, wayland: bool, codec: &str) {
+    cmd.env_remove("SM_PI4_DIRECT");
     if !pi4 {
         cmd.arg("--hwdec=auto");
         return;
     }
-    // Keep the desktop compositor and mpv's subtitle/OSD path. Copy decoded
-    // frames out of the Pi's tiled buffers before uploading them to OpenGL.
-    // Direct DRM PRIME import can give a blue picture even with hwdec active.
+    // Safe default and retry path. Avoid importing the Pi's tiled buffers
+    // into OpenGL, which can give a blue picture even with hwdec active.
     cmd.env("SM_PI4", "1")
         // Try other outputs if GL initialization fails. If none work, return
         // to the library instead of saving progress on audio-only playback.
@@ -139,8 +145,15 @@ impl Player {
         .env("SM_AUTOSUB", if play.auto_subs { "yes" } else { "no" })
         .env("SM_TRACK_DIR", &dir)
         .env_remove("SM_TUNNEL_PORT");
-        let wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty());
-        video_output(&mut cmd, *PI4, wayland, &item.codec);
+        let wayland = pi::wayland();
+        video_output(&mut cmd, *pi::PI4, wayland, &item.codec);
+        let direct = direct_candidate(*pi::PI4, wayland, &item.codec, item.width, item.height)
+            && pi::automatic_4k(&api.home);
+        if direct {
+            // The startup hook can check mpv's version and output support
+            // before selecting DMA-BUF, without a separate probe process.
+            cmd.env("SM_PI4_DIRECT", "1");
+        }
         for file in play.subtitles {
             if let Ok(p) = api.subtitle(id, file, &dir) {
                 cmd.arg(format!("--sub-file={}", path(&p)?));
@@ -157,10 +170,12 @@ impl Player {
         }
         cmd.arg("--").arg(movie);
         let child = cmd.spawn().context("Could not start mpv.")?;
+        cmd.env_remove("SM_PI4_DIRECT");
         Ok(Self {
             child,
             ipc,
-            _session: session,
+            session,
+            retry: direct.then_some(cmd),
         })
     }
     pub fn action(&mut self, a: &str) -> Result<()> {
@@ -179,7 +194,21 @@ impl Player {
         Ok(())
     }
     pub fn finished(&mut self) -> Result<Option<bool>> {
-        Ok(self.child.try_wait()?.map(|s| s.success()))
+        let Some(status) = self.child.try_wait()? else {
+            return Ok(None);
+        };
+        // A compositor can reject a particular format after the output
+        // initialized. Retry once, retaining the original seek, credentials,
+        // IPC socket, subtitle files and playback session. Never replay a
+        // normal stop or a film that already started.
+        if !status.success() && self.session.dir.join("direct-pending").is_file() {
+            if let Some(mut command) = self.retry.take() {
+                eprintln!("mpv could not start direct 4K output. Retrying with drm-copy.");
+                self.child = command.spawn().context("Could not restart mpv.")?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(status.success()))
     }
 }
 
@@ -235,6 +264,21 @@ pub fn bridge(api: &Api, argv: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_output_is_only_for_pi_4k_hevc_on_wayland() {
+        for (width, height) in [(3840, 2160), (3840, 1600), (4096, 1716)] {
+            assert!(direct_candidate(true, true, "hevc", width, height));
+            assert!(!direct_candidate(false, true, "hevc", width, height));
+            assert!(!direct_candidate(true, false, "hevc", width, height));
+            for other in ["h264", "av1", "vp9", ""] {
+                assert!(!direct_candidate(true, true, other, width, height));
+            }
+        }
+        for (width, height) in [(1920, 1080), (2560, 1440), (0, 0)] {
+            assert!(!direct_candidate(true, true, "hevc", width, height));
+        }
+    }
 
     #[test]
     fn pi_uses_one_decoder_per_codec_with_desktop_gl_output() {

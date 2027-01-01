@@ -81,25 +81,33 @@ The app opens full screen. At each desktop sign-in the session helper starts the
 
 ### Check acceleration on a Pi 4B
 
-The client detects the board automatically. Slint requests FemtoVG with OpenGL ES. For local and paired playback, mpv uses OpenGL on the desktop and requests a hardware decoder based on the scanned video codec. The `-copy` modes copy decoded frames into memory before uploading them to OpenGL, avoiding direct import of the Pi's video buffers.
+The client detects the board automatically. Slint requests OpenGL ES for the interface. For both local and paired playback, mpv selects a decoder and output based on the video and desktop session.
 
-During playback, press **Menu** on the controller or **F1** on the keyboard. Check **Hardware decoding** and the dropped-frame counts while the video plays.
+During playback, press **Menu** on the controller or **F1** on the keyboard. Check the resolution, active decoder, video output and dropped frames. Where available, the menu also shows the video frame rate and display refresh rate.
 
-| Video | Expected decoder |
-| --- | --- |
-| H.264 | `v4l2m2m-copy` |
-| HEVC / H.265 | `drm-copy` |
+| Video | Decoder | Video output |
+| --- | --- | --- |
+| 4K HEVC on supported Wayland systems | `drm` | `dmabuf-wayland` |
+| Other HEVC, including 1080p and 4K compatibility playback | `drm-copy` | `gpu` |
+| H.264 | `v4l2m2m-copy` | `gpu` |
+
+**4K HEVC** uses [mpv's Wayland DMA-BUF output](https://mpv.io/manual/stable/#video-output-drivers-dmabuf-wayland) when available. This lets the compositor use decoded frames directly and avoids copying large frames through system memory for an OpenGL upload. Cropped widescreen titles such as 3840×1600 qualify too. The app keeps the original resolution and frame rate.
+
+Direct output needs Wayland, mpv 0.36 or newer with `dmabuf-wayland`, and compositor support for the decoded buffer format. Older mpv versions use OpenGL to keep menus and subtitles visible. X11 uses OpenGL as well. If direct output fails to start, the client retries once with `drm-copy` at the original start or resume position.
+
+If the picture is blank or colours look wrong, stop playback and switch **Settings → Playback & controls → 4K HEVC output** to **Compatibility**. The switch appears on Pi 4B Wayland clients. Choose **Automatic** to try direct output again.
 
 If the menu shows **Software decoding**, check the installed mpv and FFmpeg packages on the client. Use Raspberry Pi OS packages with Pi video support. The available decoders also depend on the file's resolution and profile. The [mpv manual](https://mpv.io/manual/stable/#options-hwdec) describes these modes and fallback behavior.
 
 For a client launched at sign-in, run these commands on the Pi after testing a video.
 
 ```sh
-journalctl --user -b -u simple-media-client.service | grep -E 'Slint OpenGL|mpv requested'
-mpv --no-config --hwdec=help | grep -E 'v4l2m2m-copy|drm-copy'
+journalctl --user -b -u simple-media-client.service | grep -E 'Slint OpenGL|mpv requested|direct 4K'
+mpv --no-config --hwdec=help | grep -E 'v4l2m2m-copy|drm'
+mpv --no-config --vo=help | grep dmabuf-wayland
 ```
 
-Look for **V3D** in the Slint renderer line. **llvmpipe** and **softpipe** indicate CPU rendering. Check for a `SLINT_BACKEND=winit-software` override if the interface is slow. The mpv journal entry records the requested and active decoders. The second command lists what the player build supports.
+Look for **V3D** in the Slint renderer line. **llvmpipe** and **softpipe** indicate CPU rendering. Check for a `SLINT_BACKEND=winit-software` override if the interface is slow. The mpv journal entry records the requested and active decoders. The last two commands check the installed mpv build for the relevant decoders and video output.
 
 ## Play a movie
 

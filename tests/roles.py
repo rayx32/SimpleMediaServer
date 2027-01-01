@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -324,6 +325,39 @@ echo '{"streams":[{"codec_name":"h264"}]}'
         self.assertIn("mpv requested auto", result.stderr)
         self.assertIn("Software decoding", result.stderr)
         self.assertNotIn(str(movie), result.stderr)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("mpv"), "needs mpv and Lua")
+    def test_4k_wayland_failure_does_not_save_or_consume_playback(self):
+        # Force an unavailable compositor. Only the Rust launcher decides which
+        # resolutions are eligible, so use a tiny file to exercise its Lua hook.
+        version = subprocess.check_output(["mpv", "--no-config", "--version"], text=True)
+        match = re.search(r"mpv v?(\d+)\.(\d+)", version)
+        outputs = subprocess.check_output(["mpv", "--no-config", "--vo=help"], text=True)
+        if (not match or tuple(map(int, match.groups())) < (0, 36)
+                or "dmabuf-wayland" not in outputs):
+            self.skipTest("requires mpv with Wayland DMA-BUF and OSD support")
+        movie = self.root / "movies/Scope.mp4"
+        item = self.add_movie(movie.parent, movie)
+        session = self.command("play", id=item)["session"]
+        playback = {"id": item, "session": session}
+        self.command("save", playback=playback, pos=2, duration=6, watched=False)
+        env = dict(self.env, SM_EXEC=str(client), SM_TRACK_DIR=str(self.root),
+                   SM_MEDIA=str(item), SM_SESSION=session, SM_AUTOSUB="no",
+                   SM_PI4="1", WAYLAND_DISPLAY=str(self.root / "missing-wayland"))
+        script = Path(__file__).resolve().parents[1] / "crates/client/src/controls.lua"
+        args = ["mpv", "--no-config", "--no-terminal", "--no-load-scripts",
+                "--stop-playback-on-init-failure=yes", "--vo=null", "--ao=null",
+                "--frames=2", f"--script={script}", movie]
+        failed = subprocess.run(args, env=dict(env, SM_PI4_DIRECT="1"),
+                                capture_output=True, timeout=10, text=True)
+        self.assertNotEqual(failed.returncode, 0, failed.stderr)
+        self.assertIn("trying direct 4K output", failed.stderr)
+        self.assertTrue((self.root / "direct-pending").is_file())
+        self.assertEqual(self.command("library")["items"][0]["pos"], 2)
+        # The same playback credentials remain valid for the second attempt.
+        subprocess.run(args, env=env, timeout=10, capture_output=True, check=True)
+        self.assertLess(self.command("library")["items"][0]["pos"], 2)
+        self.command("stop", playback=playback)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("mpv"), "needs mpv and Unix IPC")
     def test_subtitle_menu(self):
