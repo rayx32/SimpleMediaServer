@@ -95,9 +95,11 @@ During playback, press **Menu** on the controller or **F1** on the keyboard. Che
 
 Direct output needs Wayland, mpv 0.36 or newer with `dmabuf-wayland`, and compositor support for the decoded buffer format. Older mpv versions use OpenGL to keep menus and subtitles visible. X11 uses OpenGL as well. If direct output fails to start, the client retries once with `drm-copy` at the original start or resume position.
 
-If playback is smooth but the picture briefly blacks out on a high refresh rate display, keep **4K HEVC output** on **Automatic** and try **Settings → Playback & controls → 4K HEVC refresh rate → Limit to 60 Hz**. During the same scene, press **Menu / F1** and check the display rate. On a 1080p 120 Hz desktop, look for 60 or 59.94 Hz with `drm` and `dmabuf-wayland`. Choose **Desktop rate** to turn the limit off.
+If the picture briefly blacks out on a high refresh rate display, keep **4K HEVC output** on **Automatic** and try **Settings → Playback & controls → App refresh rate → Limit to 60 Hz**. The setting carries over if you enabled the 4K limit in v0.2.4. Press **Menu / F1** during a 4K HEVC video to check the display rate. On a 1080p 120 Hz desktop, look for 60 or 59.94 Hz with `drm` and `dmabuf-wayland`.
 
-The limit applies to 4K HEVC movies and episodes, including paired playback. It requires a single display and a Wayland compositor supporting wlr output management. The player requests an advertised mode at the current resolution only if the desktop runs above 60 Hz. If no matching mode is available, the player keeps the desktop rate. Switching rates can briefly blank the screen at the start and end. The player restores the original mode on exit unless you changed modes or reconnected the display during playback. It does not edit your desktop configuration.
+The limit stays active across browsing and all playback, including paired libraries. It requires one display and a Wayland compositor supporting wlr output management. If the desktop runs above 60 Hz and a matching mode is available at the current resolution, the client switches once when it starts or you enable the setting. Choose **Desktop rate** or quit the client to restore the previous refresh rate. The client leaves manual mode changes and reconnected displays alone. It does not edit your desktop configuration.
+
+On a Pi 4B, **pause 4K video to show the bottom controls**. Seek and volume shortcuts still work while the video plays. Opening a full playback menu pauses the video. Closing it resumes playback only if the menu paused it. If the controller disconnected or you paused manually, select Play to continue.
 
 ![Pi playback settings with automatic output and the temporary 60 Hz limit enabled](docs/pi-refresh.png)
 
@@ -108,7 +110,7 @@ If the menu shows **Software decoding**, check the installed mpv and FFmpeg pack
 For a client launched at sign-in, run these commands on the Pi after testing a video.
 
 ```sh
-journalctl --user -b -u simple-media-client.service | grep -E 'Slint OpenGL|mpv requested|direct 4K|4K playback|4K refresh|desktop refresh'
+journalctl --user -b -u simple-media-client.service | grep -E 'Slint OpenGL|mpv requested|direct 4K|App refresh|desktop refresh'
 mpv --no-config --hwdec=help | grep -E 'v4l2m2m-copy|drm'
 mpv --no-config --vo=help | grep dmabuf-wayland
 ```
@@ -185,7 +187,7 @@ Provider searches send title information to the selected service. The app caches
 
 | Xbox | Browse | Watch |
 | --- | --- | --- |
-| D-pad or left stick | Navigate | Left/right seek 10 seconds, up/down adjust volume |
+| D-pad or left stick | Navigate | Left/right seek 10 seconds or move between icons when paused. Up/down adjust volume |
 | A | Select | Pause, resume or select |
 | B | Back | Close a menu or stop |
 | X | Browse all in sections with over 20 titles, otherwise select | Subtitles |
@@ -194,7 +196,11 @@ Provider searches send title information to the selected service. The app caches
 | LB / RB | Change page | Previous or next chapter, otherwise skip a minute |
 | Menu | Settings | Playback options |
 
-Keyboard shortcuts include arrows, Enter, Escape, Space to select, **G** to browse all, **I** for title options, `/` for search, F1 for settings and F11 for full screen. During playback use **S** for subtitles and **A** for audio. The mouse can select tiles, use the virtual keyboard and click the playback controls and timeline.
+Keyboard shortcuts include arrows, Enter, Escape, Space to select, **G** to browse all, **I** for title options, `/` for search, F1 for settings and F11 for full screen. During playback use **Space** to pause or play, **S** for subtitles and **A** for audio.
+
+Pause with a click on the video, Space or the controller's select button. Move left or right between the icons and select with Enter or the controller. The **•••** menu includes **Subtitles** and **Audio**. With a mouse, click any icon, the timeline or the volume slider.
+
+![Paused playback with play, ten-second skips, volume, stop, full screen and more options](docs/playback-controls.png)
 
 ## Optional second HTPC
 

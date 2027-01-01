@@ -1,4 +1,4 @@
-//! Temporary 4K playback refresh limit. Use the compositor's mode objects so
+//! Temporary client refresh limit. Use the compositor's mode objects so
 //! the Pi updater needs no extra utilities, custom timings or desktop files.
 use anyhow::{ensure, Result};
 use wayland_client::{
@@ -57,7 +57,7 @@ pub struct Limit {
 impl Limit {
     pub fn start() -> Option<Box<Self>> {
         Self::try_start().unwrap_or_else(|err| {
-            eprintln!("4K refresh limit unavailable: {err:#}");
+            eprintln!("App refresh limit unavailable: {err:#}");
             None
         })
     }
@@ -96,7 +96,7 @@ impl Limit {
         let output = &mut self.output;
         if restore {
             // Keep the same connection. A cable change or a manual mode
-            // change during the movie must not be undone on exit.
+            // change while browsing or playing must not be undone on exit.
             self.queue.roundtrip(output)?;
         }
         let (from, to) = if restore {
@@ -124,7 +124,7 @@ impl Limit {
         request.apply();
         self.queue.roundtrip(output)?;
         ensure!(!output.rejected, "Compositor rejected the refresh rate");
-        eprintln!("4K playback requested {:.3} Hz", f64::from(rate) / 1000.);
+        eprintln!("App refresh requested {:.3} Hz", f64::from(rate) / 1000.);
         Ok(())
     }
 }

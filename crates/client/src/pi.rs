@@ -25,6 +25,7 @@ pub fn wayland() -> bool {
 
 // A display preference belongs to the player, including when paired over SSH.
 const COMPAT_FILE: &str = "4k-compatibility";
+// Keep the setting selected by Pi clients on v0.2.4.
 const LIMIT_FILE: &str = "4k-60hz";
 
 pub fn automatic_4k(home: &Path) -> bool {

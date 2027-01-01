@@ -10,8 +10,6 @@ use std::{
 };
 
 pub struct Player {
-    #[cfg(target_os = "linux")]
-    _refresh: Option<Box<pi::refresh::Limit>>,
     session: ActiveSession,
     child: Child,
     ipc: PathBuf,
@@ -30,9 +28,24 @@ impl Drop for ActiveSession {
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
-// Scope movies often have the letterbox bars cropped off (3840x1600).
-fn pi_4k_hevc(pi4: bool, wayland: bool, codec: &str, width: i64, height: i64) -> bool {
-    pi4 && wayland && codec == "hevc" && (width >= 3840 || height >= 2160)
+// A 4K movie can have the letterbox bars cropped off (3840x1600).
+// Keep mpv's built-in bars off the moving video too, including on a retry.
+fn pi_4k_options(
+    cmd: &mut Command,
+    pi4: bool,
+    wayland: bool,
+    codec: &str,
+    width: i64,
+    height: i64,
+) -> bool {
+    cmd.env_remove("SM_PAUSED_CONTROLS");
+    if !pi4 || (width < 3840 && height < 2160) {
+        return false;
+    }
+    cmd.env("SM_PAUSED_CONTROLS", "1")
+        .args(["--osd-on-seek=no", "--no-osd-bar"]);
+    // Direct output has tighter requirements than the controls.
+    wayland && codec == "hevc"
 }
 
 fn video_output(cmd: &mut Command, pi4: bool, wayland: bool, codec: &str) {
@@ -149,8 +162,14 @@ impl Player {
         .env_remove("SM_TUNNEL_PORT");
         let wayland = pi::wayland();
         video_output(&mut cmd, *pi::PI4, wayland, &item.codec);
-        let pi_4k = pi_4k_hevc(*pi::PI4, wayland, &item.codec, item.width, item.height);
-        let direct = pi_4k && pi::automatic_4k(&api.home);
+        let direct = pi_4k_options(
+            &mut cmd,
+            *pi::PI4,
+            wayland,
+            &item.codec,
+            item.width,
+            item.height,
+        ) && pi::automatic_4k(&api.home);
         if direct {
             // The startup hook can check mpv's version and output support
             // before selecting DMA-BUF, without a separate probe process.
@@ -171,19 +190,9 @@ impl Player {
             cmd.arg(format!("--include={}", path(&headers)?));
         }
         cmd.arg("--").arg(movie);
-        // Switch before mpv opens its window. Keep one display mode across a
-        // direct-output retry, and restore it even if launching mpv fails.
-        #[cfg(target_os = "linux")]
-        let refresh = if pi_4k && pi::limit_refresh(&api.home) {
-            pi::refresh::Limit::start()
-        } else {
-            None
-        };
         let child = cmd.spawn().context("Could not start mpv.")?;
         cmd.env_remove("SM_PI4_DIRECT");
         Ok(Self {
-            #[cfg(target_os = "linux")]
-            _refresh: refresh,
             child,
             ipc,
             session,
@@ -278,17 +287,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn direct_output_is_only_for_pi_4k_hevc_on_wayland() {
-        for (width, height) in [(3840, 2160), (3840, 1600), (4096, 1716)] {
-            assert!(pi_4k_hevc(true, true, "hevc", width, height));
-            assert!(!pi_4k_hevc(false, true, "hevc", width, height));
-            assert!(!pi_4k_hevc(true, false, "hevc", width, height));
-            for other in ["h264", "av1", "vp9", ""] {
-                assert!(!pi_4k_hevc(true, true, other, width, height));
+    fn only_pi_4k_uses_paused_controls() {
+        for (pi, width, height, expected) in [
+            (true, 3840, 2160, true),
+            (true, 3840, 1600, true),
+            (true, 4096, 1716, true),
+            (false, 3840, 2160, false),
+            (true, 1920, 1080, false),
+            (true, 2560, 1440, false),
+            (true, 0, 0, false),
+        ] {
+            for codec in ["hevc", "h264", "av1", "vp9", ""] {
+                for wayland in [true, false] {
+                    let mut cmd = Command::new("mpv");
+                    let direct = pi_4k_options(&mut cmd, pi, wayland, codec, width, height);
+                    assert_eq!(direct, expected && wayland && codec == "hevc");
+                    assert_eq!(
+                        cmd.get_envs()
+                            .any(|(key, v)| key == "SM_PAUSED_CONTROLS" && v == Some("1".as_ref())),
+                        expected
+                    );
+                    assert_eq!(
+                        cmd.get_args().any(|arg| arg == "--osd-on-seek=no"),
+                        expected
+                    );
+                    assert_eq!(cmd.get_args().any(|arg| arg == "--no-osd-bar"), expected);
+                }
             }
-        }
-        for (width, height) in [(1920, 1080), (2560, 1440), (0, 0)] {
-            assert!(!pi_4k_hevc(true, true, "hevc", width, height));
         }
     }
 

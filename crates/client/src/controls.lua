@@ -3,9 +3,30 @@ local mp = require 'mp'
 local utils = require 'mp.utils'
 local exe = os.getenv('SM_EXEC')
 local overlay = mp.create_osd_overlay('ass-events')
+local shade = mp.create_osd_overlay('ass-events')
+overlay.z, shade.z = 1, 0
+-- On Pi 4K a visible Wayland OSD adds a display-sized surface even if
+-- the only thing drawn is a small transport bar.
+local paused_controls = os.getenv('SM_PAUSED_CONTROLS')=='1'
+local resume_menu, focus, hover, opened = false, 1, nil, nil
 local panel, rows, choice, message, until_time = nil, {}, 1, '', 0
 local position, duration, started, done = 0, 0, false, false
 local current_request = 0
+local draw
+local timer = mp.add_timeout(0, function() draw() end)
+local function redraw(delay)
+    timer:kill()
+    timer.timeout=delay or 0
+    timer:resume()
+end
+local function clear(layer)
+    if layer.data~='' then layer.data='' layer:update() end
+end
+local function hide_controls()
+    opened,hover=nil,nil
+    clear(overlay)
+    clear(shade)
+end
 local track_dir = os.getenv('SM_TRACK_DIR')
 local direct_pending
 if track_dir and os.getenv('SM_PI4_DIRECT')=='1' then
@@ -48,6 +69,7 @@ end
 local function tell(s)
     message = clean(s)
     until_time = mp.get_time() + 4
+    redraw()
 end
 local function run(args, callback)
     table.insert(args, 1, 'bridge')
@@ -68,26 +90,39 @@ local function save()
     end
 end
 local on_back
-local function close()
+local function close(resume)
     current_request = current_request+1
     panel, rows, on_back=nil, {}, nil
     message=''
     until_time=mp.get_time()+2
+    if resume_menu or resume then
+        if paused_controls then hide_controls() end
+        mp.set_property_bool('pause',false)
+    end
+    resume_menu=false
+    redraw()
 end
 -- Preserve the episode prefix and language/extension without splitting UTF-8.
 local function shorten(s,limit)
     if #s<=limit then return s end
-    local first=s:sub(1,limit-24):gsub('[\194-\244][\128-\191]*$','')
-    local last=s:sub(-20):gsub('^[\128-\191]+','')
+    local tail=math.min(20,math.floor(limit/2))
+    local first=s:sub(1,limit-tail-4):gsub('[\194-\244][\128-\191]*$','')
+    local last=s:sub(-tail):gsub('^[\128-\191]+','')
     return first..'…'..last
 end
 local function row(label,go)
     rows[#rows+1] = {label=shorten(label,76),go=go}
 end
 local function menu(s,back)
+    -- Nested menus share one pause. Back never resumes a video the
+    -- viewer had already paused, including after a controller disconnect.
+    if paused_controls and not panel and not mp.get_property_bool('pause') then
+        resume_menu=mp.set_property_bool('pause',true)
+    end
     current_request = current_request + 1
     panel, rows, choice, message=shorten(s,54), {}, 1, ''
     on_back=back
+    redraw()
 end
 local function select_sub(id)
     mp.set_property('sid',tostring(id))
@@ -130,7 +165,10 @@ local function find(auto)
     run({'find'},function(r,err)
         if current_request~=request then return end
         if not r or #r==0 then
-            if not auto then close() tell(err or 'No matching subtitles') end
+            if not auto then
+                menu('Subtitles')
+                row(err or 'No matching subtitles',close)
+            end
             return
         end
         if auto then
@@ -251,17 +289,37 @@ local function video_status()
         mp.get_property('width','?'),mp.get_property('height','?'),
         codec,decoder,mp.get_property('current-vo','?')),software
 end
+-- One row, shared by focus navigation, pointer hit testing and drawing.
+local actions={'toggle-pause','rewind','forward','mute','stop','fullscreen','menu'}
+local function centers(w)
+    return {78,164,238,322,w-226,w-152,w-78}
+end
 local function input(a)
-    if a=='fullscreen' then mp.commandv('cycle','fullscreen') return end
+    redraw()
+    hover=nil
     until_time=mp.get_time()+3
     message=''
+    if panel and a=='toggle-pause' then a='ok' end
+    if not panel and mp.get_property_bool('pause') then
+        if a=='left' or a=='right' then
+            focus=(focus-1+(a=='left' and -1 or 1))%#actions+1
+            return
+        end
+        if a=='ok' then a=actions[focus] end
+    end
+    if a=='fullscreen' then mp.commandv('cycle','fullscreen') return end
     if a=='stop' then save() mp.commandv('quit') return end
-    if a=='disconnect' then mp.set_property_bool('pause',true) tell('Controller disconnected · Paused') return end
+    if a=='disconnect' then
+        resume_menu=false
+        mp.set_property_bool('pause',true)
+        tell('Controller disconnected · Paused')
+        return
+    end
     if a=='subs' or a=='play' then tracks('sub') return end
     if a=='audio' or a=='search' then tracks('audio') return end
     if a=='menu' then
         menu('Playback')
-        row('Resume',function()close() mp.set_property_bool('pause',false)end)
+        row('Resume',function()close(true)end)
         row('Full screen',function()close() mp.commandv('cycle','fullscreen')end)
         row('Subtitles',function()tracks('sub')end)
         row('Audio',function()tracks('audio')end)
@@ -274,31 +332,139 @@ local function input(a)
         elseif a=='down' or a=='right' or a=='softer' then choice=math.min(#rows,choice+1)
         elseif a=='up' or a=='left' or a=='louder' then choice=math.max(1,choice-1)
         elseif a=='ok' and rows[choice] then rows[choice].go() end
-    elseif a=='ok' then mp.commandv('cycle','pause')
+    elseif a=='ok' or a=='toggle-pause' then
+        if paused_controls and mp.get_property_bool('pause') then hide_controls() end
+        mp.commandv('cycle','pause')
     elseif a=='back' then input('stop')
-    elseif a=='right' or a=='left' then seek(a=='left' and -10 or 10)
+    elseif a=='rewind' or a=='left' then seek(-10)
+    elseif a=='forward' or a=='right' then seek(10)
     elseif a=='prev' or a=='next' then
         local n=a=='prev' and -1 or 1
         if mp.get_property_number('chapters',0)>0 then mp.commandv('add','chapter',tostring(n)) else seek(60*n) end
+    elseif a=='mute' then mp.commandv('cycle','mute')
     elseif a=='louder' or a=='softer' or a=='up' or a=='down' then
         mp.commandv('add','volume',(a=='louder' or a=='up') and '4' or '-4')
-        tell('Volume '..math.floor(mp.get_property_number('volume'))..'%')
+        mp.set_property_bool('mute',false)
     end
 end
+
+-- Use ASS paths for the icons so all input methods see the same controls,
+-- including on installations without a symbol font.
+local mint, white, navy = 'BCE88C', 'FFFFFF', '211409'
+local function path(lines,x,y,color,shape,alpha)
+    lines[#lines+1]=string.format('{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H%s&\\1a&H%02X&\\p1}%s',
+        math.floor(x),math.floor(y),color,alpha or 0,shape)
+end
+local function rect(w,h)
+    return string.format('m 0 0 l %d 0 %d %d 0 %d',w,w,h,h)
+end
+local function circle(r)
+    local c=math.floor(.5523*r+.5)
+    local a,b,d=r-c,r+c,2*r
+    return string.format('m %d 0 b %d 0 %d %d %d %d %d %d %d %d %d %d %d %d 0 %d 0 %d 0 %d %d 0 %d 0',
+        r,b,d,a,d,r,d,b,b,d,r,d,a,d,b,r,a,a,r)
+end
+local button,thumb,dot=circle(28),circle(8),circle(3)
+local icons={
+    play='m 0 0 l 0 26 21 13',
+    pause='m 0 0 l 7 0 7 24 0 24 m 14 0 l 21 0 21 24 14 24',
+    speaker='m 0 8 l 6 8 15 0 15 28 6 20 0 20',
+    sound='m 0 6 b 5 10 5 16 0 20 l 2 22 b 9 17 9 9 2 4 m 5 2 b 13 8 13 18 5 24 l 7 26 b 17 19 17 7 7 0',
+    muted='m 0 2 l 2 0 7 5 12 0 14 2 9 7 14 12 12 14 7 9 2 14 0 12 5 7',
+    windowed='m 0 7 l 7 7 7 0 10 0 10 10 0 10 m 17 0 l 20 0 20 7 27 7 27 10 17 10 m 0 13 l 10 13 10 23 7 23 7 16 0 16 m 17 13 l 27 13 27 16 20 16 20 23 17 23',
+    fullscreen='m 0 10 l 0 0 10 0 10 3 3 3 3 10 m 17 0 l 27 0 27 10 24 10 24 3 17 3 m 0 13 l 3 13 3 20 10 20 10 23 0 23 m 17 20 l 24 20 24 13 27 13 27 23 17 23',
+    rewind='m 0 0 l 4 0 4 5 b 14 -4 31 3 31 16 31 35 5 37 1 21 l 4 20 b 8 33 28 30 28 16 28 6 15 0 7 8 l 12 8 12 11 0 11',
+    forward='m 31 0 l 27 0 27 5 b 17 -4 0 3 0 16 0 35 26 37 30 21 l 27 20 b 23 33 3 30 3 16 3 6 16 0 24 8 l 19 8 19 11 31 11',
+}
+local function gradient(width,height)
+    if shade.data~='' and shade.res_x==width and shade.res_y==height then return end
+    shade.res_x,shade.res_y=width,height
+    local lines={}
+    -- Cache the stationary gradient separately from the moving controls.
+    local strip=rect(width,4)
+    for i=0,71 do
+        local t=(i+.5)/72
+        path(lines,0,height-288+i*4,'170F08',strip,255-math.floor(248*t*(2-t)))
+    end
+    shade.data=table.concat(lines,'\n')
+    shade:update()
+end
+
+local function volume_max()
+    return mp.get_property_number('volume-max',100)
+end
+local function transport(lines,w,h,paused,now)
+    gradient(w,h)
+    opened=opened or now
+    -- A single short ease out. Once settled, paused controls stay still.
+    local t=math.min(1,(now-opened)/.16)
+    local ease=(1-t)^3
+    local y=h-58+math.floor(18*ease)
+    local alpha=math.floor(140*ease)
+    local function icon(x,dy,color,shape)
+        path(lines,x,y+dy,color,shape,alpha)
+    end
+    local function label(x,dy,anchor,color,size,s,clip)
+        lines[#lines+1]=string.format('{%s\\q2\\an%d\\pos(%d,%d)\\fnDejaVu Sans\\fs%d\\b1\\bord0\\shad0\\1c&H%s&\\1a&H%02X&}%s',
+            clip or '',anchor,x,y+dy,size,color,alpha,clean(s))
+    end
+    local function slider(x,dy,len,value)
+        local filled=math.floor(len*math.max(0,math.min(1,value)))
+        icon(x,dy-3,'796958',rect(len,6))
+        if filled>0 then icon(x,dy-3,mint,rect(filled,6)) end
+        icon(x+filled-8,dy-8,mint,thumb)
+    end
+    local title=mp.get_property('media-title','')
+    label(50,-100,4,white,30,shorten(title,math.floor((w-365)/20)),
+        string.format('\\clip(0,0,%d,%d)',w-330,h))
+    label(w-50,-100,6,white,24,clock(position)..'   /   '..clock(duration))
+    slider(50,-58,w-100,position/math.max(1,duration))
+
+    local xs=centers(w)
+    local selected=hover or focus
+    local function tint(i) return selected==i and navy or white end
+    icon(xs[selected]-28,-28,mint,button)
+    icon(xs[1]-(paused and 8 or 10),-12,tint(1),paused and icons.play or icons.pause)
+    for i=2,3 do
+        icon(xs[i]-16,-16,tint(i),i==2 and icons.rewind or icons.forward)
+        label(xs[i],1,5,tint(i),13,'10')
+    end
+    local muted=mp.get_property_bool('mute')
+    icon(xs[4]-16,-14,tint(4),icons.speaker)
+    icon(xs[4]+3,muted and -7 or -13,tint(4),muted and icons.muted or icons.sound)
+    slider(xs[4]+42,0,118,muted and 0 or mp.get_property_number('volume',0)/volume_max())
+    icon(xs[5]-10,-10,tint(5),rect(20,20))
+    icon(xs[6]-13,-11,tint(6),mp.get_property_bool('fullscreen') and icons.windowed or icons.fullscreen)
+    for dx=-11,11,11 do icon(xs[7]+dx-3,-3,tint(7),dot) end
+    if t<1 then redraw(.032)
+    elseif not paused then redraw(.2)
+    elseif message~='' and until_time>now then redraw(until_time-now) end
+end
+
 -- Redrawing a full-screen menu at 4K is expensive, especially if a rising
 -- drop count invalidates it on every timer tick. Keep input responsive and
 -- sample only the statistics once per second.
 local next_stats, drops, rates = 0, '', ''
-local function draw()
+local function geometry(w,h)
+    local height=math.max(720,math.ceil(900*h/w))
+    return math.floor(height*w/h+.5),height
+end
+draw=function()
     local now=mp.get_time()
-    if not panel and until_time<=now and not mp.get_property_bool('pause') then
-        if overlay.data~='' then overlay.data='' overlay:update() end
+    local paused=mp.get_property_bool('pause')
+    if not panel and not paused and (paused_controls or until_time<=now) then
+        hide_controls()
         return
     end
     local w,h=mp.get_osd_size()
-    if not w or h<=0 then return end
-    local width=720*w/h
-    overlay.res_x,overlay.res_y=width,720
+    if not w or w<=0 or h<=0 then return end
+    local width,height=geometry(w,h)
+    if panel then
+        opened,hover=nil,nil
+        clear(shade)
+        width,height=math.floor(720*w/h+.5),720
+    end
+    overlay.res_x,overlay.res_y=width,height
     local lines={}
     local function text(x,y,s,size,selected)
         lines[#lines+1]=string.format('{\\an7\\q2\\pos(%d,%d)\\fnDejaVu Sans\\fs%d\\bord3\\shad0\\1c&H%s&}%s',math.floor(x),math.floor(y),size,selected and 'BCE88C' or 'FFFFFF',clean(s))
@@ -314,7 +480,7 @@ local function draw()
         end
         if panel=='Playback' then
             text(60,482,video_status(),24,true)
-            if now>=next_stats then
+            if paused or now>=next_stats then
                 next_stats=now+1
                 drops=string.format('Dropped frames   ·   %d at decoder   ·   %d at output',
                     mp.get_property_number('decoder-frame-drop-count',0),
@@ -327,55 +493,87 @@ local function draw()
             text(60,524,drops,23,false)
             if rates~='' then text(60,564,rates,23,false) end
         end
-        local paging=#rows>8 and 'LB / RB   Page       ' or ''
-        text(60,647,'A   Select       B   Back       '..paging..choice..' / '..#rows,23,false)
+        text(60,647,'‹   Back',23,false)
+        if #rows>0 then text(width-172,647,choice..' / '..#rows,23,false) end
+        if not paused and panel=='Playback' then redraw(1)
+        elseif message~='' and until_time>now then redraw(until_time-now) end
     else
-        local fraction=math.min(1,position/math.max(1,duration))
-        local function bar(x,color)
-            lines[#lines+1]=string.format('{\\an7\\pos(50,620)\\bord0\\1c&H%s&\\p1}m 0 0 l %d 0 %d 6 0 6',color,x,x)
-        end
-        bar(math.floor(width-100),'50453A')
-        bar(math.floor((width-100)*fraction),'BCE88C')
-        text(50,555,clock(position)..'    /    '..clock(duration),25,false)
-        text(50,647,mp.get_property_bool('pause') and 'A    Play' or 'A    Pause',26,true)
-        text(265,647,'X    Subtitles',26,false)
-        text(535,647,'Y    Audio',26,false)
-        text(750,647,'B    Stop',26,false)
+        transport(lines,width,height,paused,now)
     end
     if message~='' and until_time>now then text(50,9,message,24,true) end
     local content=table.concat(lines,'\n')
     if content~=overlay.data then overlay.data=content overlay:update() end
 end
-local function mouse()
-    local x,y=mp.get_mouse_pos()
+local function pointer()
     local w,h=mp.get_osd_size()
-    if h<=0 then return end
-    x,y=x*720/h,y*720/h
-    if panel then
+    if not w or w<=0 or h<=0 then return end
+    local x,y=mp.get_mouse_pos()
+    if panel then return 'panel',x*720/h,y*720/h end
+    if not opened then return end
+    local width,height=geometry(w,h)
+    x,y=x*width/w,y*height/h
+    local xs=centers(width)
+    if math.abs(y-(height-116))<=20 and x>=40 and x<=width-40 then
+        return 'seek',math.max(0,math.min(1,(x-50)/(width-100)))
+    end
+    if math.abs(y-(height-58))<=32 then
+        for i,cx in ipairs(xs) do
+            if math.abs(x-cx)<=32 then return 'button',i end
+        end
+        if x>=xs[4]+34 and x<=xs[4]+168 then
+            return 'volume',math.max(0,math.min(1,(x-xs[4]-42)/118))
+        end
+    end
+end
+local function mouse()
+    local kind,x,y=pointer()
+    if kind=='panel' then
         local index=math.floor((choice-1)/8)*8+math.floor((y-122)/55)+1
         if y>=610 then input('back') elseif y>=122 and y<562 and rows[index] then choice=index input('ok') end
-    elseif y>638 then
-        if x<244 then input('ok') elseif x<515 then input('subs') elseif x<736 then input('audio') else input('stop') end
-    elseif y>590 then mp.commandv('seek',100*math.min(1,math.max(0,(x-50)/(720*w/h-100))),'absolute-percent')
-    else input('ok') end
+    elseif kind=='button' then
+        input(actions[x])
+        hover=x
+    elseif kind=='volume' then
+        mp.set_property_number('volume',volume_max()*x)
+        mp.set_property_bool('mute',false)
+    elseif kind=='seek' then mp.commandv('seek',100*x,'absolute-percent+exact')
+    else input('toggle-pause') end
+end
+local function mouse_move()
+    if panel or (paused_controls and not opened) then return end
+    local kind,index=pointer()
+    local next_hover=kind=='button' and index or nil
+    if not paused_controls then until_time=mp.get_time()+3 end
+    if not opened or hover~=next_hover then hover=next_hover redraw() end
 end
 mp.register_script_message('sm-input',input)
-for key,a in pairs({SPACE='ok',ENTER='ok',ESC='back',BS='back',s='subs',S='subs',a='audio',A='audio',q='stop',LEFT='left',RIGHT='right',UP='up',DOWN='down',PGUP='prev',PGDWN='next',F1='menu',MBTN_RIGHT='back',MBTN_BACK='back',WHEEL_UP='louder',WHEEL_DOWN='softer'}) do
+for key,a in pairs({SPACE='toggle-pause',ENTER='ok',ESC='back',BS='back',s='subs',S='subs',a='audio',A='audio',q='stop',LEFT='left',RIGHT='right',UP='up',DOWN='down',PGUP='prev',PGDWN='next',F1='menu',MBTN_RIGHT='back',MBTN_BACK='back',WHEEL_UP='louder',WHEEL_DOWN='softer'}) do
     local act=a
     mp.add_forced_key_binding(key,'sm-'..key,function() input(act) end)
 end
-mp.add_forced_key_binding('F11','sm-fullscreen',function()mp.commandv('cycle','fullscreen')end)
+mp.add_forced_key_binding('F11','sm-fullscreen',function()input('fullscreen')end)
 mp.add_forced_key_binding('MBTN_LEFT','sm-click',mouse)
 mp.add_forced_key_binding('MBTN_LEFT_DBL','sm-dbl',function()mp.commandv('cycle','fullscreen')end)
-mp.add_forced_key_binding('MOUSE_MOVE','sm-move',function()until_time=mp.get_time()+3 end)
+mp.add_forced_key_binding('MOUSE_MOVE','sm-move',mouse_move)
+mp.observe_property('osd-dimensions','native',function() redraw() end)
+local function refresh_visible()
+    if opened and mp.get_property_bool('pause') then redraw() end
+end
+mp.observe_property('fullscreen','bool',refresh_visible)
+mp.observe_property('volume','number',refresh_visible)
+mp.observe_property('mute','bool',refresh_visible)
 mp.observe_property('time-pos','number',function(_,v) if v then position=v end end)
 mp.observe_property('duration','number',function(_,v) if v then duration=v end end)
-mp.observe_property('pause','bool',function(_,v) if v then save() end end)
+mp.observe_property('pause','bool',function(_,v)
+    focus,hover=1,nil
+    if v and not resume_menu then save() end
+    if not v and paused_controls and not panel then hide_controls() end
+    redraw()
+end)
 local function start_playback(direct)
     started=true
-    -- Leave the video surface unobstructed for compositor scanout. The
-    -- transport bar is still available immediately on input.
-    if not direct then until_time=mp.get_time()+3 end
+    if not paused_controls and not direct then until_time=mp.get_time()+3 end
+    redraw()
     if os.getenv('SM_AUTOSUB')=='yes' then
         if #sidecars>0 then return end
         for _,t in ipairs(mp.get_property_native('track-list',{})) do if t.type=='sub' then return end end
@@ -389,6 +587,7 @@ mp.register_event('file-loaded',function()
 end)
 local reported
 mp.register_event('playback-restart',function()
+    refresh_visible()
     if direct_pending then
         if mp.get_property('hwdec-current')~='drm' or mp.get_property('current-vo')~='dmabuf-wayland' then
             mp.commandv('quit','2')
@@ -418,4 +617,3 @@ mp.register_event('end-file',function(e)
 end)
 mp.register_event('shutdown',save)
 mp.add_periodic_timer(10,save)
-mp.add_periodic_timer(0.12,draw)

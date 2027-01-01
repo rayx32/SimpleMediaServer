@@ -359,23 +359,7 @@ echo '{"streams":[{"codec_name":"h264"}]}'
         self.assertLess(self.command("library")["items"][0]["pos"], 2)
         self.command("stop", playback=playback)
 
-    @unittest.skipUnless(os.name == "posix" and shutil.which("mpv"), "needs mpv and Unix IPC")
-    def test_subtitle_menu(self):
-        movies = self.root / "movies"
-        movie = movies / "Example.mkv"
-        embedded = self.root / "embedded.srt"
-        cue = "1\n00:00:00,000 --> 00:00:05,000\n"
-        embedded.write_text(cue + "Embedded\n")
-        item = self.add_movie(movies, movie, "-i", embedded, "-c:s", "srt")
-        (movies / "Subs").mkdir()
-        (movies / "Subs/Example.en.srt").write_text(cue + "Matched\n")
-        (movies / "Other.srt").write_text(cue + "Manual\n")
-        play = self.command("play", id=item)
-        (self.root / "sidecars.json").write_text(json.dumps([
-            {"path": t["local_file"], "label": t["label"]} for t in play["sidecars"]
-        ]))
-        env = dict(self.env, SM_EXEC=str(client), SM_TRACK_DIR=str(self.root),
-                   SM_MEDIA=str(item), SM_SESSION=play["session"], SM_AUTOSUB="no")
+    def playback_controls(self, movie, env):
         script = Path(__file__).resolve().parents[1] / "crates/client/src/controls.lua"
         ipc = str(self.root / "control")
         player = subprocess.Popen([
@@ -414,6 +398,65 @@ echo '{"streams":[{"codec_name":"h264"}]}'
             self.assertEqual(value, expected)
 
         expect("time-pos", 1)
+        return command, expect
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("mpv"), "needs mpv and Unix IPC")
+    def test_pi_4k_controls_only_resume_their_own_pause(self):
+        movie = self.root / "controls.mp4"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "color=s=160x90:r=10:d=60", "-c:v", "mpeg4", movie], check=True)
+        env = dict(self.env, SM_EXEC="/bin/true", SM_PAUSED_CONTROLS="1")
+        command, expect = self.playback_controls(movie, env)
+
+        def press(*keys):
+            for key in keys:
+                command("script-message", "sm-input", key)
+
+        # While already paused, wrap left to More, then select Subtitles.
+        press("left", "ok", "down", "down", "ok", "back", "right", "ok")
+        expect("pause", False)
+        press("menu")
+        expect("pause", True)
+        press("down", "down", "ok", "back")
+        expect("pause", False)
+        press("audio")
+        expect("pause", True)
+        press("back")
+        expect("pause", False)
+        press("ok")
+        expect("pause", True)
+        # Left on the bar focuses More, never a seek into the playing file.
+        press("left", "ok", "back", "left", "left", "left", "ok")
+        expect("mute", True)
+        self.assertTrue(command("get_property", "pause"))
+        press("up")
+        expect("mute", False)
+        press("menu", "ok")
+        expect("pause", False)
+        press("subs")
+        expect("pause", True)
+        press("disconnect", "back", "up")
+        expect("volume", 108)
+        self.assertTrue(command("get_property", "pause"))
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("mpv"), "needs mpv and Unix IPC")
+    def test_subtitle_menu(self):
+        movies = self.root / "movies"
+        movie = movies / "Example.mkv"
+        embedded = self.root / "embedded.srt"
+        cue = "1\n00:00:00,000 --> 00:00:05,000\n"
+        embedded.write_text(cue + "Embedded\n")
+        item = self.add_movie(movies, movie, "-i", embedded, "-c:s", "srt")
+        (movies / "Subs").mkdir()
+        (movies / "Subs/Example.en.srt").write_text(cue + "Matched\n")
+        (movies / "Other.srt").write_text(cue + "Manual\n")
+        play = self.command("play", id=item)
+        (self.root / "sidecars.json").write_text(json.dumps([
+            {"path": t["local_file"], "label": t["label"]} for t in play["sidecars"]
+        ]))
+        env = dict(self.env, SM_EXEC=str(client), SM_TRACK_DIR=str(self.root),
+                   SM_MEDIA=str(item), SM_SESSION=play["session"], SM_AUTOSUB="no")
+        command, expect = self.playback_controls(movie, env)
         for text in ["Embedded", "Matched", "Manual"]:
             # Reopening focuses the active track. The next row after the
             # matched file is Browse, where the first row is Parent folder.

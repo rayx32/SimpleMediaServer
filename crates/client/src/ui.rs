@@ -240,6 +240,8 @@ struct Ui {
     stack: Vec<Menu>,
     entry: Option<Entry>,
     player: Option<Player>,
+    #[cfg(target_os = "linux")]
+    refresh_limit: Option<Box<pi::refresh::Limit>>,
     note: String,
     until: Instant,
     mode: &'static str,
@@ -843,6 +845,19 @@ impl Ui {
         menu.synopsis = summary;
     }
 
+    // Own the mode for the whole client session, including transitions
+    // between the library, mpv and any decoder retry.
+    fn apply_refresh_limit(&mut self) {
+        #[cfg(target_os = "linux")]
+        if *pi::PI4 && pi::wayland() {
+            if !pi::limit_refresh(&self.api.home) {
+                self.refresh_limit = None;
+            } else if self.refresh_limit.is_none() {
+                self.refresh_limit = pi::refresh::Limit::start();
+            }
+        }
+    }
+
     fn controls(&mut self) {
         let mut rows = vec![
             row("A / Enter · Select or pause", "B / Esc · Back", "back", ""),
@@ -871,10 +886,10 @@ impl Ui {
             } else {
                 "Desktop rate"
             };
-            rows.insert(1, row("4K HEVC refresh rate", refresh, "4k-refresh", ""));
+            rows.insert(1, row("App refresh rate", refresh, "app-refresh", ""));
             self.menu(
                 "Playback & controls",
-                "Try 60 Hz for brief blackouts or Compatibility for a blank or discoloured picture.",
+                "The refresh rate applies while Simple Media is open. Pause 4K video to show controls.",
                 rows,
             );
         } else {
@@ -1488,14 +1503,21 @@ impl Ui {
             }
             "quit" => slint::quit_event_loop()?,
             "help" => self.controls(),
-            "4k-output" | "4k-refresh" => {
+            "4k-output" | "app-refresh" => {
                 let selected = p.i;
                 if op == "4k-output" {
                     pi::toggle_4k(&self.api.home)?;
-                    self.info("Applies the next time you play a 4K HEVC video.");
+                    self.info(
+                        "Choose Compatibility if the picture is blank or the colours look wrong.",
+                    );
                 } else {
                     pi::toggle_refresh(&self.api.home)?;
-                    self.info("Only during 4K HEVC playback. The desktop rate returns on exit.");
+                    self.apply_refresh_limit();
+                    self.info(if pi::limit_refresh(&self.api.home) {
+                        "Up to 60 Hz while the app is open, if supported."
+                    } else {
+                        "Using the desktop refresh rate."
+                    });
                 }
                 self.stack.pop();
                 self.controls();
@@ -2045,6 +2067,8 @@ pub fn run(api: Api, fullscreen: bool) -> Result<()> {
         stack: Vec::new(),
         entry: None,
         player: None,
+        #[cfg(target_os = "linux")]
+        refresh_limit: None,
         note: String::new(),
         until: Instant::now(),
         mode: "key",
@@ -2076,6 +2100,7 @@ pub fn run(api: Api, fullscreen: bool) -> Result<()> {
             thread::sleep(Duration::from_millis(100));
         }
     }
+    app.apply_refresh_limit();
     app.render(&w);
     let shared = Rc::new(RefCell::new(app));
     let state = shared.clone();
@@ -2126,7 +2151,7 @@ pub fn run(api: Api, fullscreen: bool) -> Result<()> {
                     // Some window managers leave keyboard focus on Slint during playback.
                     "s" | "S" if u.player.is_some() => "subs",
                     "a" | "A" if u.player.is_some() => "audio",
-                    " " if u.player.is_some() => "ok",
+                    " " if u.player.is_some() => "toggle-pause",
                     " " => "play",
                     "/" => "search",
                     "i" | "I" => "options",
